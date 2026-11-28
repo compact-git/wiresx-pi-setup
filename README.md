@@ -6,16 +6,12 @@ box64 + Wine で動かします。手順は手引きサイトを参照してく�
 - **自己責任でお使いください。サポートは行っていません**
 - 八重洲無線株式会社とは関係ありません。WIRES-X 本体・ロゴ・アイコンはこのリポジトリに含まれません(各自が公式サイトから入手します)
 
-## リリース
-
-| タグ | 内容 |
-|---|---|
-| `wine-10.0` | Wine 10.0(Kron4ek/Wine-Builds の `wine-10.0-amd64-wow64.tar.xz`)の**無改変の控え**。本家から取得できないときに、セットアップがここから取得します |
-
 ## Wine 10.0 の控えについて
 
 - 元のファイル: https://github.com/Kron4ek/Wine-Builds/releases/tag/10.0 の `wine-10.0-amd64-wow64.tar.xz`
-- 内容は本家と同一です(無改変)。SHA-256 は [`mirror/wine-10.0-SHA256SUMS`](mirror/wine-10.0-SHA256SUMS)
+- 置き場所: [`mirror/`](mirror/) に3分割(`.part0`〜`.part2`。1ファイル 25 MiB 未満)で置いています
+  - 元に戻すには、順につなげます: `cat wine-10.0-amd64-wow64.tar.xz.part* > wine-10.0-amd64-wow64.tar.xz`
+- 内容は本家と同一です(無改変)。SHA-256 は [`mirror/wine-10.0-SHA256SUMS`](mirror/wine-10.0-SHA256SUMS)(つなげた後のファイルと、各分割ファイル)
 - セットアップは、本家 → この控え の順に取得し、SHA-256 が一致しない場合は導入を中止します
 - Wine は GNU LGPL 2.1 以降のソフトウェアです
   - Wine のソース: https://dl.winehq.org/wine/source/10.0/wine-10.0.tar.xz(WineHQ)
