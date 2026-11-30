@@ -17,3 +17,9 @@ box64 + Wine で動かします。手順は手引きサイトを参照してく�
   - Wine のソース: https://dl.winehq.org/wine/source/10.0/wine-10.0.tar.xz(WineHQ)
   - ビルド手順: https://github.com/Kron4ek/Wine-Builds(Kron4ek/Wine-Builds のスクリプト)
 - WIRES-X 用に直した Wine の部品(wininet.dll / msgsm32.acm / comctl32.dll)は、このファイルとは別にキットに同梱しています。ソースは Wine 10.0 と、キット内のパッチ `wiresx/lab/share/wine-fixes/wine-10.0-wiresx.patch` です
+
+## ライセンス
+
+- このキット本体は MIT ライセンスです(`Copyright (c) compact`。[`LICENSE`](LICENSE))
+- キットに同梱・セットアップ中に取得する第三者の部品と、そのライセンスは [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) にまとめています(Wine とその修正版は GNU LGPL 2.1 以降)
+- WIRES-X は八重洲無線株式会社、Raspberry Pi は Raspberry Pi Ltd、Windows は Microsoft Corporation の商標または登録商標です
