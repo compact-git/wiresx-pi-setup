@@ -22,4 +22,5 @@ box64 + Wine で動かします。手順は手引きサイトを参照してく�
 
 - このキット本体は MIT ライセンスです(`Copyright (c) compact`。[`LICENSE`](LICENSE))
 - キットに同梱・セットアップ中に取得する第三者の部品と、そのライセンスは [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) にまとめています(Wine とその修正版は GNU LGPL 2.1 以降)
+- AppImage 版の第三者のソフトウェアは `appimage/THIRD_PARTY_NOTICES.md` を参照してください
 - WIRES-X は八重洲無線株式会社、Raspberry Pi は Raspberry Pi Ltd、Windows は Microsoft Corporation の商標または登録商標です
