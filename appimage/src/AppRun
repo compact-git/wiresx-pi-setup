@@ -49,24 +49,58 @@ inform() { if gui; then ui_info "$1"; else say ""; say "$1"; fi; }
 command -v python3 >/dev/null || stop_with "$(_t kit_need_python)"
 if [ "$ARCH" = aarch64 ] && [ "$(getconf PAGESIZE)" != 4096 ]; then
   if tr -d '\0' </proc/device-tree/model 2>/dev/null | grep -q 'Raspberry Pi 5\|Compute Module 5'; then
-    PAGE_NOTE=$(_t ins_page_pi5)
+    PAGE_NOTE=ins_page_pi5
   else
     stop_with "$(_t ins_page_other "$(getconf PAGESIZE)")"
   fi
 fi
 DISP_NOTE=""
 if [ -z "${DISPLAY:-}" ]; then
-  if [ -n "${WAYLAND_DISPLAY:-}" ]; then DISP_NOTE=$(_t ins_no_xwayland); else DISP_NOTE=$(_t ins_no_display); fi
+  if [ -n "${WAYLAND_DISPLAY:-}" ]; then DISP_NOTE=ins_no_xwayland; else DISP_NOTE=ins_no_display; fi
 fi
 
 OLD=""; [ -f "$DEST/share/VERSION" ] && OLD=$(cat "$DEST/share/VERSION")
-if [ "$OLD" = "$VER" ]; then intro=$(_t ins_reinstall "$VER" "$DEST")
-elif [ -n "$OLD" ]; then intro=$(_t ins_update "$OLD" "$VER" "$DEST")
-else intro=$(_t ins_new "$VER" "$DEST"); fi
-intro+=$'\n\n'"$(_t ins_what "$WINEPREFIX")"
-[ -n "${PAGE_NOTE:-}" ] && intro+=$'\n\n'"$PAGE_NOTE"
-[ -n "$DISP_NOTE" ] && intro+=$'\n\n'"$DISP_NOTE"
-ask "$intro" "$(_t ins_install)" "$(_t run_cancel)" || exit 0
+make_intro() {
+  if [ "$OLD" = "$VER" ]; then intro=$(_t ins_reinstall "$VER" "$DEST")
+  elif [ -n "$OLD" ]; then intro=$(_t ins_update "$OLD" "$VER" "$DEST")
+  else intro=$(_t ins_new "$VER" "$DEST"); fi
+  intro+=$'\n\n'"$(_t ins_what "$WINEPREFIX")"
+  [ -n "${PAGE_NOTE:-}" ] && intro+=$'\n\n'"$(_t "$PAGE_NOTE")"
+  [ -n "$DISP_NOTE" ] && intro+=$'\n\n'"$(_t "$DISP_NOTE")"
+  return 0
+}
+# The screens follow the system language. A button switches to the other language (日本語 / English);
+# the choice is kept in ~/.config/wiresx-lab/ui.conf for the installed kit as well.
+switch_lang() {
+  if [ "$WX_UI_LANG" = ja ]; then WX_UI_LANG=en; else WX_UI_LANG=ja; fi
+  export WX_UI_LANG
+  wx_load_msgs
+  UI_TITLE="$(_t ins_title)"
+  mkdir -p "$WX_CONF_DIR" && echo "WX_UI_LANG=\"$WX_UI_LANG\"" >"$WX_CONF_DIR/ui.conf"
+}
+while :; do
+  make_intro
+  [ "$YES" = 1 ] && break
+  if gui && ui_yad; then
+    rc=0
+    _yad --image=dialog-information --width=560 --text="$(_esc "$intro")" --button="$(_t ins_switch_lang):2" \
+      --button="$(_t run_cancel):1" --button="$(_t ins_install):0" || rc=$?
+  elif gui; then
+    rc=0
+    out=$(_zen --question --width 560 --text "$intro" --ok-label "$(_t ins_install)" --cancel-label "$(_t run_cancel)" \
+      --extra-button "$(_t ins_switch_lang)") || rc=$?
+    [ "$rc" = 1 ] && [ "$out" = "$(_t ins_switch_lang)" ] && rc=2
+  else
+    say ""; say "$intro"
+    read -rp "[y/N] ($(_t ins_switch_lang_tty)) > " a || a=n
+    case "${a,,}" in y) rc=0 ;; l) rc=2 ;; *) rc=1 ;; esac
+  fi
+  case "$rc" in
+    0) break ;;
+    2) switch_lang ;;
+    *) exit 0 ;;
+  esac
+done
 
 if wx_running; then
   ask "$(_t ins_stop_wiresx)" "$(_t ins_stop_and_continue)" "$(_t run_cancel)" || exit 0

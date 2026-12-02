@@ -117,16 +117,30 @@ show_commands() {   # chosen ids
   fi
 }
 
+# Runs the chosen settings as root. The log is appended (date, method, exit code), never overwritten.
+# Exit code: 0 = done / 126 = the password window was closed (pkexec) / 127 = no permission or wrong password /
+#            other = a command failed
 run_root() {   # chosen ids
-  local f="$WX_STATE_DIR/root-tasks.sh" rc
+  local f="$WX_STATE_DIR/root-tasks.sh" rc how
   script_for "$@" >"$f"
+  { echo; echo "===== $(date '+%F %T') $*"; } >>"$LOGS/root-tasks.log"
   if command -v pkexec >/dev/null; then
-    pkexec /bin/sh "$f" >"$LOGS/root-tasks.log" 2>&1; rc=$?
+    how=pkexec
+    pkexec /bin/sh "$f" >>"$LOGS/root-tasks.log" 2>&1; rc=$?
   elif [ -t 0 ] && command -v sudo >/dev/null; then
-    sudo /bin/sh "$f" 2>&1 | tee "$LOGS/root-tasks.log"; rc=${PIPESTATUS[0]}
-  else rc=127; fi
+    how=sudo
+    sudo /bin/sh "$f" 2>&1 | tee -a "$LOGS/root-tasks.log"; rc=${PIPESTATUS[0]}
+  else how=none; rc=127; fi
+  echo "===== $how exit_code=$rc" >>"$LOGS/root-tasks.log"
   rm -f "$f"
   return "$rc"
+}
+fail_text() {   # exit code → what happened
+  case "$1" in
+    126) _t root_failed_closed ;;
+    127) _t root_failed_auth ;;
+    *)   _t root_failed_cmd "$LOGS/root-tasks.log" ;;
+  esac
 }
 
 if [ "${1:-}" = --undo ]; then
@@ -164,17 +178,32 @@ if ui_have && [ ! -t 0 ]; then
   chosen=(); for t in "${TASKS[@]}"; do grep -qxF "${t#*|}" <<<"$sel" && chosen+=("${t%%|*}"); done
   [ ${#chosen[@]} -gt 0 ] || exit 0
   if [ "$rc" = 2 ]; then show_commands "${chosen[@]}"; exit 0; fi
-  if run_root "${chosen[@]}"; then
-    ui_info "$(_t root_done)"$'\n'"$(after_notes "${chosen[@]}")"
-  else
-    ui_warn "$(_t root_failed)"; show_commands "${chosen[@]}"
-  fi
+  # Not done (window closed, wrong password, ...): try again, show the commands, or later
+  while :; do
+    rr=0; run_root "${chosen[@]}" || rr=$?
+    if [ "$rr" = 0 ]; then ui_info "$(_t root_done)"$'\n'"$(after_notes "${chosen[@]}")"; break; fi
+    if ui_yad; then
+      rc=0; _yad --image=dialog-warning --width=520 --text="$(_esc "$(fail_text "$rr")")" \
+        --button="$(_t root_later):1" --button="$(_t root_myself):2" --button="$(_t root_retry):0" || rc=$?
+    else
+      rc=0; _zen --question --width 520 --text "$(fail_text "$rr")" --ok-label "$(_t root_retry)" \
+        --cancel-label "$(_t root_later)" --extra-button "$(_t root_myself)" >/tmp/.wx-zen.$$ || rc=$?
+      [ "$rc" = 1 ] && grep -qxF "$(_t root_myself)" /tmp/.wx-zen.$$ && rc=2; rm -f /tmp/.wx-zen.$$
+    fi
+    case "$rc" in
+      0) continue ;;
+      2) show_commands "${chosen[@]}"; break ;;
+      *) ui_info "$(_t root_later_note)"; break ;;
+    esac
+  done
 else
   _tl root_intro
   for t in "${TASKS[@]}"; do echo "  - ${t#*|}"; done
   read -rp "$(_t root_ask_tty) " a || a=n
   case "${a,,}" in
-    y) if run_root "${ids[@]}"; then _tl root_done; after_notes "${ids[@]}"; else _tl root_failed; show_commands "${ids[@]}"; fi ;;
+    y) rr=0; run_root "${ids[@]}" || rr=$?
+       if [ "$rr" = 0 ]; then _tl root_done; after_notes "${ids[@]}"
+       else fail_text "$rr"; echo; _tl root_retry_tty; show_commands "${ids[@]}"; fi ;;
     m) show_commands "${ids[@]}" ;;
     *) _tl root_later_note ;;
   esac

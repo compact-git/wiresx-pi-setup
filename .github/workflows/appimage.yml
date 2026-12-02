@@ -25,13 +25,13 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Build yad (and box64 on aarch64) on Debian 12
         run: |
           docker run --rm -v "$PWD:/src" -w /src debian:bookworm sh appimage/build-tools.sh out/tools-${{ matrix.arch }}
           sudo chown -R "$(id -u):$(id -g)" out
           tar -C out -czf tools-${{ matrix.arch }}.tar.gz tools-${{ matrix.arch }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: tools-${{ matrix.arch }}
           path: tools-${{ matrix.arch }}.tar.gz
@@ -44,15 +44,15 @@ jobs:
         arch: [x86_64, aarch64]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
           name: tools-${{ matrix.arch }}
       - name: Pack the AppImage
         run: |
           tar -xzf tools-${{ matrix.arch }}.tar.gz
           appimage/build.sh ${{ matrix.arch }} "$PWD/tools-${{ matrix.arch }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: appimage-${{ matrix.arch }}
           path: appimage/out/*
@@ -65,8 +65,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
           pattern: appimage-*
           merge-multiple: true
