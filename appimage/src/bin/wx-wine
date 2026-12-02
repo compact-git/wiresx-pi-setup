@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Runs the kit's own Wine with the WIRES-X folder (~/.wine-wiresx). On ARM (aarch64) through the kit's box64.
+#   wx-wine <exe or wine command>   e.g. wx-wine winecfg / wx-wine reg query ...
+#   wx-wineserver -k                … stop all of Wine (for this folder)
+# The Wine and box64 installed on the system are never used. To try other ones at your own risk:
+#   WX_WINE_DIR=<folder with bin/wine>   WX_BOX64=<path to box64>
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+WINE_DIR="${WX_WINE_DIR:-$WX_RUNTIME/wine/current}"
+export WINEARCH=win64
+export WINEDEBUG="${WINEDEBUG:-fixme-all}"
+# The screen language was decided before this (WX_UI_LANG). From here on, LANG is Wine's language for WIRES-X.
+# (passed with env at the end, so this shell does not complain when the locale is missing)
+WL="$(wx_wine_lang)"
+wx_display_fix
+# Started from a terminal or SSH, XMODIFIERS may be missing and Japanese input would not reach Wine.
+# Fill it in from the input method that is running.
+if [ -z "${XMODIFIERS:-}" ]; then
+  if pgrep -u "$(id -u)" -x fcitx5 >/dev/null 2>&1 || pgrep -u "$(id -u)" -x fcitx >/dev/null 2>&1; then export XMODIFIERS=@im=fcitx
+  elif pgrep -u "$(id -u)" -x ibus-daemon >/dev/null 2>&1; then export XMODIFIERS=@im=ibus; fi
+fi
+export PATH="$WINE_DIR/bin:$PATH"
+
+if [ ! -x "$WINE_DIR/bin/wine" ]; then
+  _tl wine_missing "$WINE_DIR" >&2
+  exit 127
+fi
+
+RUNNER=()
+if [ "$(uname -m)" != x86_64 ]; then
+  B="${WX_BOX64:-$WX_RUNTIME/box64/box64}"
+  [ -x "$B" ] || { _tl wine_box64_missing "$B" >&2; exit 127; }
+  RUNNER=("$B")
+  export PATH="$(dirname "$B"):$PATH"
+  export BOX64_NOBANNER="${BOX64_NOBANNER:-1}"
+  export BOX64_LOG="${BOX64_LOG:-0}"           # detailed log only when asked (BOX64_LOG=1)
+  # The kit's own settings file, not /etc/box64.box64rc or ~/.box64rc
+  [ -z "${WX_BOX64:-}" ] && [ -f "$WX_RUNTIME/box64/box64rc" ] && export BOX64_RCFILE="$WX_RUNTIME/box64/box64rc"
+  [ -d "$WX_RUNTIME/box64/x64lib" ] && export BOX64_LD_LIBRARY_PATH="$WX_RUNTIME/box64/x64lib${BOX64_LD_LIBRARY_PATH:+:$BOX64_LD_LIBRARY_PATH}"
+fi
+
+# Record which Wine build opened the WIRES-X folder (one line, e.g. wine-10.0-amd64-wow64).
+# The Raspberry Pi kit writes the same file, so each kit can see which Wine was used last.
+if [ "$WINEPREFIX" = "$HOME/.wine-wiresx" ] && [ -d "$WINEPREFIX" ]; then
+  WX_BUILD=$(basename "$(readlink -f "$WINE_DIR")")
+  WX_PREV=$(cat "$WINEPREFIX/.wiresx-wine-build" 2>/dev/null || true)
+  if [ "$WX_PREV" != "$WX_BUILD" ]; then
+    if [ -n "$WX_PREV" ] && [ "$(printf '%s\n%s\n' "$WX_PREV" "$WX_BUILD" | sort -V | tail -1)" = "$WX_PREV" ]; then
+      mkdir -p "$LOGS"; printf '%s %s\n' "$(date '+%F %T')" "$(_t wine_older_build "$WX_PREV" "$WX_BUILD")" >>"$LOGS/kit.log"
+      _tl wine_older_build "$WX_PREV" "$WX_BUILD" >&2
+    fi
+    echo "$WX_BUILD" >"$WINEPREFIX/.wiresx-wine-build" 2>/dev/null || true
+  fi
+fi
+
+case "$(basename "$0")" in
+  wx-wineserver) exec env LANG="$WL" LC_ALL="$WL" "${RUNNER[@]}" "$WINE_DIR/bin/wineserver" "$@" ;;
+  *)             exec env LANG="$WL" LC_ALL="$WL" "${RUNNER[@]}" "$WINE_DIR/bin/wine" "$@" ;;
+esac

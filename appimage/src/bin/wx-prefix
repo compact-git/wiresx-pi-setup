@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# Manages the WIRES-X folder (Wine prefix ~/.wine-wiresx)
+#   wx-prefix init    … create it (only updates the settings when it already exists)
+#   wx-prefix ports [--use auto|hri200|pdn|both]
+#                     … redo the COM port assignment and the port list (SetupAPI) entries
+#                       (PDN: COM3 / HRI-200: COM4)
+#                       auto (default): only the devices that are connected. The HRI-200 first (both when unknown)
+#                       * an HRI-200 entry left behind stops WIRES-X with SIO ERROR when it runs with PDN
+#   wx-prefix ports --status  … the current entries (hri200 / pdn / both)
+#   wx-prefix fonts   … Japanese font substitution
+#   wx-prefix desktop … keep Wine's "Desktop" apart from yours (no .lnk files on your desktop)
+#   wx-prefix mono    … install wine-mono (.NET), only when it is needed
+#   wx-prefix reset   … move the folder aside and create it again
+set -Eeuo pipefail
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+WINE_MONO_VERSION="9.4.0"
+STATE="$WINEPREFIX/.wx-lab"
+W="$WX_BIN/wx-wine"
+mkdir -p "$LOGS"
+
+say() { printf '   %s\n' "$*"; }
+
+# Deleting does not fail when the value was not there
+wine_reg() { WINEDEBUG=-all "$W" reg "$@" >/dev/null 2>&1 || [ "$1" = delete ]; }
+win_path() { WINEDEBUG=-all "$W" winepath -w "$1" 2>/dev/null || echo "$1"; }
+
+do_init() {
+  if [ ! -f "$WINEPREFIX/system.reg" ]; then
+    say "$(_t prefix_creating "$WINEPREFIX")"
+    # No Mono/Gecko questions while creating it (wx-prefix mono when needed). No GStreamer (not used by WIRES-X).
+    # winemenubuilder off: Wine must not add file associations or menu items to your desktop.
+    local rc=0
+    ( WINEDLLOVERRIDES="mscoree,mshtml,winegstreamer,winemenubuilder.exe=" WINEDEBUG=-all "$W" wineboot -u; exit $? ) >"$LOGS/wineboot.log" 2>&1 || rc=$?
+    echo "wineboot exit_code=$rc" >>"$LOGS/wineboot.log"
+    "$WX_BIN/wx-wineserver" -w >>"$LOGS/wineboot.log" 2>&1 || true
+    [ -f "$WINEPREFIX/system.reg" ] || { _tl prefix_create_failed "$rc" "$LOGS/wineboot.log" >&2; exit 1; }
+  else
+    say "$(_t prefix_existing "$WINEPREFIX")"
+  fi
+  mkdir -p "$STATE"
+  wine_reg add 'HKCU\Software\Wine' /v Version /t REG_SZ /d win10 /f
+  wine_reg add 'HKCU\Software\Wine\Drivers' /v Audio /t REG_SZ /d pulse /f
+  # Stops the input mode indicator from flickering during conversion (InputStyle=root).
+  # UseTakeFocus=N made it worse, so it is not used.
+  wine_reg add 'HKCU\Software\Wine\X11 Driver' /v InputStyle /t REG_SZ /d root /f
+  do_fonts
+  do_ports auto
+  do_desktop
+  "$WX_BIN/wx-wineserver" -w || true
+  say "$(_t prefix_done)"
+}
+
+# The kit's Japanese font (Noto Sans JP) goes into the folder, so Japanese text shows even when the
+# system has no Japanese fonts. Windows Japanese font names are replaced with it.
+do_fonts() {
+  local reg="$STATE/fonts.reg" f="$WX_SHARE/fonts/NotoSansJP-Regular.otf"
+  if [ -f "$f" ]; then
+    mkdir -p "$WINEPREFIX/drive_c/windows/Fonts"
+    cp -f "$f" "$WINEPREFIX/drive_c/windows/Fonts/"
+  fi
+  python3 - "$reg" <<'PY'
+import sys
+jp = "Noto Sans JP"
+names = ["MS Gothic", "ＭＳ ゴシック", "MS PGothic", "ＭＳ Ｐゴシック", "MS UI Gothic", "MS Mincho", "ＭＳ 明朝",
+         "MS PMincho", "ＭＳ Ｐ明朝", "Meiryo", "メイリオ", "Meiryo UI", "Yu Gothic", "游ゴシック", "Yu Gothic UI",
+         "Yu Mincho", "游明朝"]
+targets = ["Tahoma", "Segoe UI", "Microsoft Sans Serif", "MS Shell Dlg", "MS Shell Dlg 2", "Arial", "Lucida Sans Unicode"]
+link = ["NotoSansJP-Regular.otf,Noto Sans JP"]
+esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
+msz = ",".join(f"{b:02x}" for b in ("\0".join(link) + "\0\0").encode("utf-16-le"))
+L = ["Windows Registry Editor Version 5.00", "",
+     r"[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes]"]
+L += [f'"{esc(k)}"="{jp}"' for k in names]
+L += ["", r"[HKEY_CURRENT_USER\Software\Wine\Fonts\Replacements]"]
+L += [f'"{esc(k)}"="{jp}"' for k in names]
+L += ["", r"[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontLink\SystemLink]"]
+L += [f'"{esc(t)}"=hex(7):{msz}' for t in targets]
+open(sys.argv[1], "w", encoding="utf-16").write("\r\n".join(L) + "\r\n")
+PY
+  wine_reg import "$(win_path "$reg")" && say "$(_t prefix_fonts_done)"
+}
+
+# Wine connects Windows' "Desktop" to your ~/Desktop, so the installer's shortcut (Wires-X.lnk,
+# which cannot be opened on Linux) would appear on your desktop. Keep them apart.
+do_desktop() {
+  local u d
+  # No menu items / file associations from Wine's "Start menu" on your desktop
+  wine_reg add 'HKCU\Software\Wine\DllOverrides' /v winemenubuilder.exe /t REG_SZ /d "" /f
+  wine_reg delete 'HKLM\Software\Microsoft\Windows\CurrentVersion\RunServices' /v winemenubuilder /f
+  for u in "$WINEPREFIX"/drive_c/users/*/; do
+    [ "$(basename "$u")" = Public ] && continue
+    d="${u}Desktop"
+    if [ -L "$d" ]; then
+      rm -f "$d"; mkdir -p "$d"
+      # An empty folder may be linked again when Wine updates; leave a marker file
+      echo "wiresx kit: kept apart from the Linux desktop" >"$d/wiresx-kit.txt"
+    fi
+  done
+  # No "program error" window when it crashes (it would keep WIRES-X from ending, so the watchdog could not restart it)
+  wine_reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f
+  say "$(_t prefix_desktop_done)"
+}
+
+# The cable's VID/PID and its name on Windows
+detect_cable() {   # $1 = device path (may be empty)
+  VID=067B; PID=2303; NAME="Prolific USB-to-Serial Comm Port"
+  if [ -n "${1:-}" ] && [ -e "$1" ] && command -v udevadm >/dev/null; then
+    local props v p
+    props=$(udevadm info -q property -n "$(readlink -f "$1")" 2>/dev/null || true)
+    v=$(sed -n 's/^ID_VENDOR_ID=//p' <<<"$props"); p=$(sed -n 's/^ID_MODEL_ID=//p' <<<"$props")
+    [ -n "$v" ] && VID=${v^^}
+    [ -n "$p" ] && PID=${p^^}
+  fi
+  # SCU-55/56 are PL2303GC (Windows shows another name)
+  [ "$PID" != "2303" ] && NAME="Prolific PL2303GC USB Serial COM Port"
+  return 0
+}
+
+map_com() {   # $1=COM name $2=Linux device
+  local lc; lc=$(tr '[:upper:]' '[:lower:]' <<<"$1")
+  wine_reg add 'HKLM\Software\Wine\Ports' /v "$1" /t REG_SZ /d "$2" /f
+  rm -f "$WINEPREFIX/dosdevices/$lc"
+  ln -sfn "$2" "$WINEPREFIX/dosdevices/$lc"
+}
+
+# Which devices to register, from what is connected: hri200 / pdn / both
+detect_use() {
+  local hri=0 pdn=0
+  wx_have_hri && hri=1
+  wx_have_pdn && pdn=1
+  if [ $hri = 1 ] && [ $pdn = 1 ]; then echo both
+  elif [ $hri = 1 ]; then echo hri200
+  elif [ $pdn = 1 ]; then echo pdn
+  else echo both; fi            # neither is visible: keep both, so the HRI-200 is not lost
+}
+current_use() { [ -f "$STATE/ports.env" ] && sed -n 's/^USE=//p' "$STATE/ports.env" | tail -1; return 0; }
+last_dev() { [ -f "$STATE/ports.env" ] && sed -n "s/^$1=//p" "$STATE/ports.env" | tail -1; return 0; }
+
+do_ports() {   # $1 = auto / hri200 / pdn / both
+  local use="${1:-auto}" dev hdev
+  [ "$use" = auto ] && use=$(detect_use)
+  case "$use" in hri200|pdn|both) ;; *) _tl prefix_use_usage >&2; exit 2 ;; esac
+  mkdir -p "$STATE"
+  # The device to point at. When it is not connected now, keep the last one (or a usual name)
+  dev=$(wx_find_port pdn); [ -n "$dev" ] || dev=$(last_dev DEVICE); [ -n "$dev" ] || dev=/dev/ttyUSB0
+  hdev=$(wx_find_port hri200); [ -n "$hdev" ] || hdev=$(last_dev DEVICE_HRI); [ -n "$hdev" ] || hdev=/dev/ttyACM0
+  detect_cable "$dev"
+  # Remove the previous entries
+  if [ -f "$STATE/ports-key" ]; then
+    while read -r k; do [ -n "$k" ] && wine_reg delete "$k" /f; done <"$STATE/ports-key"
+  fi
+  wine_reg delete 'HKLM\Software\Wine\Ports' /v "$COM_PORT" /f
+  wine_reg delete 'HKLM\Software\Wine\Ports' /v "$COM_HRI" /f
+  rm -f "$WINEPREFIX/dosdevices/$(tr '[:upper:]' '[:lower:]' <<<"$COM_PORT")" "$WINEPREFIX/dosdevices/$(tr '[:upper:]' '[:lower:]' <<<"$COM_HRI")"
+  # Register them where Windows' device manager would show them (SetupAPI). WIRES-X looks for ports there.
+  local key="HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Enum\\USB\\VID_${VID}&PID_${PID}"
+  local hkey="HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Enum\\USB\\VID_26AA&PID_0002"
+  local hname="HRI-200 Communication device A"
+  local reg="$STATE/ports.reg" keys=()
+  echo "REGEDIT4" >"$reg"
+  if [ "$use" != hri200 ]; then
+    map_com "$COM_PORT" "$dev"
+    cat >>"$reg" <<EOF
+
+[$key\\WIRESXLAB0]
+"ClassGUID"="{4D36E978-E325-11CE-BFC1-08002BE10318}"
+"Class"="Ports"
+"FriendlyName"="$NAME ($COM_PORT)"
+"DeviceDesc"="$NAME"
+"Mfg"="Prolific"
+"HardwareID"="USB\\\\VID_${VID}&PID_${PID}"
+"Service"="Serial"
+
+[$key\\WIRESXLAB0\\Device Parameters]
+"PortName"="$COM_PORT"
+EOF
+    keys+=("$key")
+  fi
+  if [ "$use" != pdn ]; then
+    map_com "$COM_HRI" "$hdev"
+    cat >>"$reg" <<EOF
+
+[$hkey\\WIRESXHRI0]
+"ClassGUID"="{4D36E978-E325-11CE-BFC1-08002BE10318}"
+"Class"="Ports"
+"FriendlyName"="$hname ($COM_HRI)"
+"DeviceDesc"="$hname"
+"Mfg"="YAESU MUSEN"
+"HardwareID"="USB\\\\VID_26AA&PID_0002"
+"Service"="usbser"
+
+[$hkey\\WIRESXHRI0\\Device Parameters]
+"PortName"="$COM_HRI"
+EOF
+    keys+=("$hkey")
+  fi
+  wine_reg import "$(win_path "$reg")"
+  printf '%s\n' "${keys[@]}" >"$STATE/ports-key"
+  printf 'USE=%s\nVID=%s\nPID=%s\nNAME=%s\nCOM=%s\nDEVICE=%s\nCOM_HRI=%s\nDEVICE_HRI=%s\n' \
+    "$use" "$VID" "$PID" "$NAME" "$COM_PORT" "$dev" "$COM_HRI" "$hdev" >"$STATE/ports.env"
+  case "$use" in
+    hri200) say "$(_t prefix_ports_hri "$COM_HRI" "$hdev")" ;;
+    pdn)    say "$(_t prefix_ports_pdn "$COM_PORT" "$dev" "VID_${VID}&PID_${PID}")" ;;
+    both)   say "$(_t prefix_ports_both "$COM_HRI" "$COM_PORT")" ;;
+  esac
+}
+
+do_mono() {
+  local f="wine-mono-${WINE_MONO_VERSION}-x86.msi"
+  local url="https://github.com/madewokherd/wine-mono/releases/download/wine-mono-${WINE_MONO_VERSION}/$f"
+  local cache="$WX_STATE_DIR"; mkdir -p "$cache"
+  [ -f "$cache/$f" ] || curl -fL --retry 3 -o "$cache/$f" "$url"
+  "$W" msiexec /i "$(win_path "$cache/$f")"
+  say "$(_t prefix_mono_done "$WINE_MONO_VERSION")"
+}
+
+do_reset() {
+  local bak; bak="$WINEPREFIX.bak-$(date +%Y%m%d%H%M%S)"
+  "$WX_BIN/wx-wineserver" -k 2>/dev/null || true
+  [ -d "$WINEPREFIX" ] && mv "$WINEPREFIX" "$bak" && say "$(_t prefix_moved "$bak")"
+  do_init
+}
+
+case "${1:-}" in
+  init) do_init ;;
+  ports)
+    case "${2:-}" in
+      --status) u=$(current_use); echo "${u:-both}"; exit 0 ;;
+      --use) do_ports "${3:-auto}" ;;
+      "") do_ports auto ;;
+      *) _tl prefix_use_usage >&2; exit 2 ;;
+    esac
+    "$WX_BIN/wx-wineserver" -w || true ;;
+  fonts) mkdir -p "$STATE"; do_fonts ;;
+  desktop) do_desktop ;;
+  mono) do_mono ;;
+  reset) do_reset ;;
+  *) sed -n '2,13p' "$0"; exit 1 ;;
+esac

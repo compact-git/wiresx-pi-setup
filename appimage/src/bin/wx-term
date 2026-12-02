@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Runs a kit command in a terminal window (for menu items such as WIRES-X Environment Check)
+#   wx-term <kit command> [args...]   e.g. wx-term wx-check menu
+# Uses the desktop's terminal. With none, the output is shown in a window instead.
+set -uo pipefail
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+[ $# -ge 1 ] || { sed -n '2,4p' "$0"; exit 2; }
+CMD=("$WX_BIN/$1"); shift; CMD+=("$@")
+inner="$(printf '%q ' "${CMD[@]}"); echo; read -rp $(printf '%q' "$(_t term_press_enter) ") _"
+
+if [ -t 0 ] && [ -t 1 ]; then exec "${CMD[@]}"; fi
+for t in x-terminal-emulator gnome-terminal kgx konsole xfce4-terminal mate-terminal lxterminal qterminal tilix terminator kitty alacritty foot xterm; do
+  command -v "$t" >/dev/null || continue
+  case "$t" in
+    gnome-terminal|kgx) exec "$t" -- bash -c "$inner" ;;
+    xfce4-terminal|mate-terminal|terminator) exec "$t" -x bash -c "$inner" ;;
+    kitty|foot) exec "$t" bash -c "$inner" ;;
+    *) exec "$t" -e bash -c "$inner" ;;
+  esac
+done
+# No terminal: show the output in a window (questions cannot be answered there)
+UI_CLASS=wiresx-lab-check; UI_TITLE="$(_t chk_title)"
+# shellcheck source=../lib/ui.sh
+. "$WX_ROOT/lib/ui.sh"
+out=$(mktemp)
+case "${CMD[*]}" in *" menu"*) CMD=("$WX_BIN/wx-check" env) ;; esac
+"${CMD[@]}" </dev/null >"$out" 2>&1
+sed -i 's/\x1b\[[0-9;]*m//g' "$out"
+ui_have && ui_textfile "$(_t term_no_terminal)" "$out"
+rm -f "$out"

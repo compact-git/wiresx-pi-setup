@@ -1,0 +1,113 @@
+name: AppImage
+
+# Builds WIRES-X-Setup_v<version>-x86_64.AppImage / -aarch64.AppImage
+#   push to an appimage/* branch → build only (download them from the run's artifacts)
+#   tag appimage-v<version>     → build and publish a GitHub release
+on:
+  push:
+    branches: ["appimage/**"]
+    paths: ["appimage/**", ".github/workflows/appimage.yml"]
+    tags: ["appimage-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tools:
+    name: helpers (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build yad (and box64 on aarch64) on Debian 12
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src debian:bookworm sh appimage/build-tools.sh out/tools-${{ matrix.arch }}
+          sudo chown -R "$(id -u):$(id -g)" out
+          tar -C out -czf tools-${{ matrix.arch }}.tar.gz tools-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools-${{ matrix.arch }}
+          path: tools-${{ matrix.arch }}.tar.gz
+
+  package:
+    name: AppImage (${{ matrix.arch }})
+    needs: tools
+    strategy:
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tools-${{ matrix.arch }}
+      - name: Pack the AppImage
+        run: |
+          tar -xzf tools-${{ matrix.arch }}.tar.gz
+          appimage/build.sh ${{ matrix.arch }} "$PWD/tools-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage-${{ matrix.arch }}
+          path: appimage/out/*
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/appimage-v')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: appimage-*
+          merge-multiple: true
+          path: dist
+      - name: Sources for the bundled GPL / LGPL parts
+        run: |
+          set -e
+          VER=$(cat appimage/VERSION)
+          [ "refs/tags/appimage-v$VER" = "$GITHUB_REF" ] || { echo "tag does not match appimage/VERSION ($VER)"; exit 1; }
+          # Wine 10.0 (WineHQ) and the WIRES-X patches
+          curl -fL --retry 3 -o dist/wine-10.0.tar.xz https://dl.winehq.org/wine/source/10.0/wine-10.0.tar.xz
+          tar -C appimage/src/share/wine-fixes -czf dist/wine-10.0-wiresx-patches.tar.gz \
+            wine-10.0-wiresx.patch wine-10.0-user32-dbcs-fixes.patch
+          # yad (GPL-3.0) at the tag that was built
+          git clone -q --depth 1 --branch v14.1 https://github.com/v1cont/yad /tmp/yad
+          git -C /tmp/yad archive --format=tar.gz --prefix=yad-14.1/ -o "$PWD/dist/yad-14.1-source.tar.gz" HEAD
+          cd dist
+          sha256sum WIRES-X-Setup_*.AppImage wine-10.0.tar.xz wine-10.0-wiresx-patches.tar.gz yad-14.1-source.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(cat appimage/VERSION)
+          cat > notes.md <<EOF
+          WIRES-X Linux キット(AppImage 版)v$VER / WIRES-X Linux Kit (AppImage edition) v$VER
+
+          - x86_64: \`WIRES-X-Setup_v$VER-x86_64.AppImage\`(一般的な PC / most PCs)
+          - aarch64: \`WIRES-X-Setup_v$VER-aarch64.AppImage\`(Raspberry Pi など ARM の 64 ビット / 64-bit ARM such as Raspberry Pi)
+
+          使い方: ダウンロードしたファイルに実行の権限を付けて、開いてください(\`chmod +x WIRES-X-Setup_*.AppImage\`)。導入後は削除して構いません。
+          Usage: make the downloaded file executable and open it (\`chmod +x WIRES-X-Setup_*.AppImage\`). It can be deleted after installing.
+
+          手引き / Guide: appimage/README.md(appimage/README.en.md)
+          ライセンス / Licenses: LICENSE(MIT)、appimage/THIRD_PARTY_NOTICES.md
+          Wine・yad のソース(LGPL / GPL)と WIRES-X 用のパッチは、このリリースに添付しています。
+          The sources of Wine and yad (LGPL / GPL) and the WIRES-X patches are attached to this release.
+
+          非公式のキットです。八重洲無線株式会社とは関係ありません。無保証です。WIRES-X は含まれません。
+          Unofficial; not affiliated with YAESU MUSEN CO., LTD. No warranty. WIRES-X is not included.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --title "WIRES-X Linux Kit $VER (AppImage)" --notes-file notes.md \
+            dist/WIRES-X-Setup_*.AppImage dist/*.buildinfo dist/wine-10.0.tar.xz dist/wine-10.0-wiresx-patches.tar.gz \
+            dist/yad-14.1-source.tar.gz dist/SHA256SUMS

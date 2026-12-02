@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# Installs WIRES-X (the installer you downloaded from YAESU's website) into the WIRES-X folder
+#   wx-install-wiresx ~/Downloads/<file>.zip   (the zip itself, an extracted folder, or the exe / msi)
+#   wx-install-wiresx                         (looks for a WIRES-X zip in Downloads and the like)
+#   wx-install-wiresx --gui                   (from the menu: asks for the file when none is found)
+#   wx-install-wiresx --finish-if-needed      (at login: completes the last steps if they were interrupted)
+#
+# * The Windows USB drivers in the installer cannot be installed on Wine (errors there can be ignored)
+# * Closing the terminal does not stop the installation; the last steps (menu icon, autostart question)
+#   are done in the background. If they could not be completed (power loss etc.), they run at the next login.
+set -Eeuo pipefail
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+mkdir -p "$LAB/installer" "$LOGS"
+PENDING="$LAB/install.pending"
+GUI=0; [ "${1:-}" = --gui ] && { GUI=1; shift; }
+SRC="${1:-}"
+STEPLOG="$LOGS/install_steps.log"
+
+find_wiresx() {
+  find "$WINEPREFIX/drive_c" -type f -iname 'wires-x.exe' -not -ipath '*/appdata/*' -not -ipath '*/windows/installer/*' 2>/dev/null | head -1 || true
+}
+UI_CLASS=wiresx-lab-settings; UI_TITLE="$(_t inst_title)"
+# shellcheck source=../lib/ui.sh
+. "$WX_ROOT/lib/ui.sh"
+# Errors go to the terminal, and to a window when there is no terminal
+fail() { echo "[NG] $*" >&2; { [ ! -t 1 ] || [ "$GUI" = 1 ]; } && ui_have && ui_error "$*"; exit 1; }
+
+# ---- From a terminal: run the work detached from the terminal and show its progress there
+#   (closing the terminal must not stop it)
+if [ "${WX_DETACHED:-0}" != 1 ] && [ "$SRC" != --finish-if-needed ] && [ -t 1 ]; then
+  _tl inst_keep_open
+  OUT="$LOGS/install_console_$(date +%Y%m%d_%H%M%S).log"
+  : >"$OUT"
+  WX_DETACHED=1 setsid "$0" "$@" </dev/null >"$OUT" 2>&1 &
+  pid=$!
+  tail --pid="$pid" -n +1 -f "$OUT" 2>/dev/null
+  wait "$pid"; exit $?
+fi
+
+# zip → folder. File names in Japanese zips are Shift_JIS (cp932); Python decodes them correctly.
+unzip_cp932() {   # $1=zip $2=folder
+  python3 - "$1" "$2" <<'PY'
+import os, sys, zipfile
+src, dst = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(src) as z:
+    for i in z.infolist():
+        name = i.filename
+        if not i.flag_bits & 0x800:          # not marked as UTF-8: the bytes are Shift_JIS
+            try:
+                name = name.encode("cp437").decode("cp932")
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                pass
+        name = name.replace("\\", "/")
+        out = os.path.normpath(os.path.join(dst, name))
+        if not out.startswith(os.path.abspath(dst) + os.sep) and out != os.path.abspath(dst):
+            continue                          # ignore paths that leave the folder
+        if name.endswith("/"):
+            os.makedirs(out, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with z.open(i) as r, open(out, "wb") as w:
+            w.write(r.read())
+PY
+}
+
+# The installer exe: Install.exe > setup.exe > open= in Autorun.inf (SetupMenu*.exe is not used)
+pick_exe() {
+  local d="$1" e n ar o
+  for n in install.exe setup.exe; do
+    e=$(find "$d" -maxdepth 3 -type f -iname "$n" | head -1); [ -n "$e" ] && { echo "$e"; return; }
+  done
+  ar=$(find "$d" -maxdepth 2 -type f -iname 'autorun.inf' | head -1)
+  if [ -n "$ar" ]; then
+    o=$(tr -d '\r' <"$ar" | sed -n 's/^[Oo][Pp][Ee][Nn]=\(.*\)$/\1/p' | head -1 | sed 's/\\/\//g')
+    if [ -n "$o" ] && [ -f "$(dirname "$ar")/$o" ] && ! [[ "${o,,}" == *setupmenu* ]]; then echo "$(dirname "$ar")/$o"; return; fi
+  fi
+  find "$d" -maxdepth 3 -type f -iname '*.exe' ! -iname 'setupmenu*' ! -iname '*driver*' | head -1
+}
+
+# Japanese or international (English) WIRES-X: decides Wine's language for it
+installer_lang() {   # $1 = folder or file
+  local d="$1"; [ -d "$d" ] || d=$(dirname "$d")
+  case "$(readlink -f "$1" | tr '[:upper:]' '[:lower:]')" in
+    */ja-jp/*) echo ja_JP.UTF-8; return ;;
+    */en-us/*) echo en_US.UTF-8; return ;;
+  esac
+  if find "$d" -maxdepth 3 -type d -iname 'ja-JP' 2>/dev/null | grep -q .; then echo ja_JP.UTF-8
+  elif find "$d" -maxdepth 3 -type d -iname 'en-US' 2>/dev/null | grep -q .; then echo en_US.UTF-8
+  elif [[ "$(basename "$1" | tr '[:upper:]' '[:lower:]')" =~ wx[0-9]+en ]]; then echo en_US.UTF-8
+  else wx_wine_lang; fi
+}
+
+install_main() {
+exec 8>"$LAB/.install.lock"
+flock -n 8 || fail "$(_t inst_already_running)"
+wx_have_python || fail "$(_t kit_need_python)"
+# Where to look: the Downloads folder, ~/Downloads, ~/ダウンロード, the desktop, home
+DIRS=()
+xdl=$(xdg-user-dir DOWNLOAD 2>/dev/null || true)
+[ -n "$xdl" ] && [ "$xdl" != "$HOME" ] && DIRS+=("$xdl")
+for d in "$HOME/Downloads" "$HOME/ダウンロード" "$HOME/Desktop" "$HOME"; do
+  [ -d "$d" ] && [[ " ${DIRS[*]} " != *" $d "* ]] && DIRS+=("$d")
+done
+DL="${DIRS[0]:-$HOME/Downloads}"
+
+if [ -z "$SRC" ]; then
+  SRC=$(for d in "${DIRS[@]}"; do find "$d" -maxdepth 1 -type f -iname '*.zip' -printf '%T@ %p\n' 2>/dev/null; done |
+        sort -rn | cut -d' ' -f2- | grep -iE '/[^/]*(wires|wx)[^/]*$' | grep -viE 'wiresx-pi-setup|wiresx-pi-guide|WIRES-X-Setup' | head -1 || true)
+  if [ -n "$SRC" ] && [ "$GUI" = 1 ] && ui_have; then
+    ui_question "$(_t inst_found_use "$SRC")" "$(_t inst_use_this)" "$(_t inst_choose_other)" || SRC=""
+  fi
+  if [ -z "$SRC" ]; then
+    if ui_have && { [ "$GUI" = 1 ] || [ ! -t 0 ]; }; then
+      SRC=$(ui_file "$(_t inst_choose_title)" "$DL/") || exit 0
+    else
+      echo "[NG] $(_t inst_zip_not_found "${DIRS[*]}")" >&2
+      sed -n '2,6p' "$0" >&2; exit 1
+    fi
+  fi
+  _tl inst_found "$SRC"
+fi
+[ -e "$SRC" ] || fail "$(_t inst_file_missing "$SRC")"
+
+wx_display_fix
+[ -n "${DISPLAY:-}" ] || fail "$(_t run_no_display)"
+[ -f "$WINEPREFIX/system.reg" ] || "$WX_BIN/wx-prefix" init
+# Keep the installer's shortcut (.lnk) off your desktop
+"$WX_BIN/wx-prefix" desktop >/dev/null 2>&1 || true
+
+dst=""
+case "${SRC,,}" in
+  *.zip)
+    dst="$LAB/installer/$(basename "${SRC%.*}")"
+    rm -rf "$dst"; mkdir -p "$dst"
+    unzip_cp932 "$SRC" "$dst" || fail "$(_t inst_unzip_failed "$SRC")"
+    EXE=$(pick_exe "$dst") ;;
+  *.exe|*.msi) EXE="$SRC" ;;
+  *) if [ -d "$SRC" ]; then EXE=$(pick_exe "$SRC"); else fail "$(_t inst_bad_file)"; fi ;;
+esac
+[ -n "${EXE:-}" ] || fail "$(_t inst_no_exe "$(ls "${dst:-$SRC}" 2>/dev/null | head -5 | xargs)")"
+
+# Wine's language for this WIRES-X (Japanese: ja_JP.UTF-8 / international: en_US.UTF-8)
+WL=$(installer_lang "${dst:-$SRC}")
+mkdir -p "$WX_CONF_DIR"; echo "WX_WINE_LANG=\"$WL\"" >"$WX_CONF_DIR/wine.conf"
+if ! wx_locale_ok "$WL"; then
+  echo "[!] $(_t inst_locale_missing "$WL")" >&2
+  if ui_yad && { [ "$GUI" = 1 ] || [ ! -t 0 ]; }; then
+    rc=0
+    _yad --image=dialog-warning --width=520 --text="$(_esc "$(_t inst_locale_missing "$WL")")" \
+      --button="$(_t run_cancel):1" --button="$(_t inst_continue):3" --button="$(_t inst_add_locale):0" || rc=$?
+    case $rc in
+      0) "$WX_BIN/wx-root-tasks" </dev/null || true ;;
+      3) ;;
+      *) exit 0 ;;
+    esac
+  elif ui_have && { [ "$GUI" = 1 ] || [ ! -t 0 ]; }; then
+    ui_question "$(_t inst_locale_missing "$WL")" "$(_t inst_continue)" "$(_t run_cancel)" || exit 0
+  fi
+fi
+
+_tl inst_installer "$EXE"
+_tl inst_follow_screen
+LOG="$LOGS/install_wiresx_$(date +%Y%m%d_%H%M%S).log"
+date '+%F %T' >"$PENDING"      # removed when the last steps are done (otherwise they run at the next login)
+pending_entry on
+cd "$(dirname "$EXE")"
+if [[ "${EXE,,}" == *.msi ]]; then
+  WINEDEBUG=err+all "$WX_BIN/wx-wine" msiexec /i "$(basename "$EXE")" >"$LOG" 2>&1 || true
+else
+  WINEDEBUG=err+all "$WX_BIN/wx-wine" "$(basename "$EXE")" >"$LOG" 2>&1 || true
+fi
+# Install.exe (the Autorun menu) starts the real installer and ends at once. Wait until every
+# Windows program in the WIRES-X folder has ended, however long the installer screen stays open.
+# (No time limit: the Raspberry Pi kit's 60-second limit closed an installer that was left open.)
+_tl inst_waiting
+"$WX_BIN/wx-wineserver" -w || true
+
+FOUND=$(find_wiresx)
+if [ -z "$FOUND" ]; then
+  rm -f "$PENDING"; pending_entry off
+  fail "$(_t inst_exe_not_found "$LOG")"
+fi
+finish "$FOUND"
+}
+
+# While the last steps are pending, a login entry completes them at the next login (removed afterwards)
+pending_entry() {
+  local e="$HOME/.config/autostart/wiresx-lab-finish.desktop"
+  if [ "$1" = on ]; then
+    mkdir -p "$(dirname "$e")"
+    printf '[Desktop Entry]\nType=Application\nName=WIRES-X install (last steps)\nExec=%s --finish-if-needed\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n' "$WX_BIN/wx-install-wiresx" >"$e"
+  else
+    rm -f "$e"
+  fi
+}
+
+# ---- Last steps (after the installer)
+fstep() { mkdir -p "$LOGS"; echo "$(date '+%F %T') $(_t inst_step "$*")" >>"$STEPLOG"; }
+finish() {
+FOUND="$1"
+fstep "start ($FOUND)"
+echo "$FOUND" >"$LAB/wiresx.path"
+_tl inst_done_path "$FOUND"
+"$WX_BIN/wx-prefix" ports >/dev/null || true
+fstep "ports done"
+
+# Menu icon: WIRES-X's own icon, taken from the program on your PC (not part of the kit).
+# Needs icoutils (wrestool / icotool); without it the kit's icon stays.
+ICON_DIR="$HOME/.local/share/wiresx-lab"; mkdir -p "$ICON_DIR"
+ICON=""
+if command -v wrestool >/dev/null && command -v icotool >/dev/null; then
+  tmp=$(mktemp -d)
+  if wrestool -x -t 14 "$FOUND" -o "$tmp" 2>/dev/null && ls "$tmp"/*.ico >/dev/null 2>&1; then
+    icotool -x -o "$tmp" "$(ls -S "$tmp"/*.ico | head -1)" 2>/dev/null || true
+    big=$(ls -S "$tmp"/*.png 2>/dev/null | head -1 || true)
+    [ -n "$big" ] && cp "$big" "$ICON_DIR/wiresx.png" && ICON="$ICON_DIR/wiresx.png"
+  fi
+  rm -rf "$tmp"
+fi
+fstep "icon done (${ICON:-kit icon})"
+M="$HOME/.local/share/applications/wiresx-lab-wiresx.desktop"
+if [ -n "$ICON" ] && [ -f "$M" ]; then
+  sed -i "s|^Icon=.*|Icon=$ICON|" "$M"
+  _tl inst_icon_done
+fi
+command -v update-desktop-database >/dev/null && update-desktop-database -q "$HOME/.local/share/applications" 2>/dev/null || true
+fstep "menu done"
+# "WIRES-X Auto Start" chosen in the installer (registry YmLanAutoStart = 1) → start WIRES-X at login here too.
+# Not chosen / unknown → ask once (later: WIRES-X Settings)
+adet=0; "$WX_BIN/wx-autostart" detect >/dev/null || adet=$?
+fstep "Auto Start detect $adet (0=chosen 1=not chosen 2=unknown)"
+if [ "$adet" = 0 ]; then
+  "$WX_BIN/wx-autostart" on >/dev/null && _tl inst_autostart_on_from_installer
+else
+  [ "$adet" = 1 ] && _tl inst_autostart_not_chosen
+  ans=n
+  if [ -t 0 ]; then read -rp "$(_t inst_ask_autostart_tty) " ans || true
+  else
+    UI_ONTOP=1   # in front of the installer and the terminal
+    ui_have && ui_question "$(_t inst_ask_autostart)" "$(_t inst_autostart_yes)" "$(_t inst_autostart_no)" && ans=y
+    UI_ONTOP=""
+  fi
+  if [ "${ans,,}" = y ]; then "$WX_BIN/wx-autostart" on >/dev/null && _tl inst_autostart_on
+  else _tl inst_autostart_off; fi
+fi
+mkdir -p "$WX_CONF_DIR" && touch "$WX_CONF_DIR/autostart.migrated"
+fstep "autostart done ($( [ -f "$HOME/.config/autostart/wiresx-lab-autostart.desktop" ] && echo on || echo off))"
+echo
+_tl inst_next
+rm -f "$PENDING"; pending_entry off
+fstep "complete"
+if ui_have && [ ! -t 0 ]; then
+  ui_question "$(_t inst_complete_gui)" "$(_t inst_start_now)" "$(_t ui_close)" && setsid -f "$WX_BIN/wiresx" >/dev/null 2>&1 </dev/null
+fi
+return 0
+}
+
+if [ "$SRC" = --finish-if-needed ]; then
+  # Complete the last steps if they were interrupted (power loss etc.)
+  [ -f "$PENDING" ] || exit 0
+  exec 8>"$LAB/.install.lock"; flock -n 8 || exit 0        # installing now: do nothing
+  F=$(find_wiresx)
+  if [ -n "$F" ]; then
+    echo "$(date '+%F %T') $(_t inst_finish_previous)" >>"$LOGS/install_finish.log"
+    finish "$F" </dev/null >>"$LOGS/install_finish.log" 2>&1 || true
+  fi
+  rm -f "$PENDING"; pending_entry off
+  exit 0
+fi
+install_main

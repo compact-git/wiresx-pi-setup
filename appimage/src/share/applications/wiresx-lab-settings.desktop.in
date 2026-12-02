@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=WIRES-X Settings
+Name[ja]=WIRES-X の設定
+Comment=Start at login, watchdog, no sleep while running, device (HRI-200 / PDN), language
+Comment[ja]=自動起動・見張り・実行中のスリープ・使う機器(HRI-200 / PDN)・表示の言語を切り替えます
+Exec=@BIN@/wx-settings
+Icon=preferences-system
+Terminal=false
+Categories=X-WIRES-X;HamRadio;Settings;
+StartupWMClass=wiresx-lab-settings

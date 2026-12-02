@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# WIRES-X Linux Kit — installer (AppImage)
+#   Double-click (or ./WIRES-X-Setup_…AppImage) to install or update.
+#   Everything goes into your home folder (~/.local/share/wiresx); the AppImage can be deleted afterwards.
+#   Options: --cli (questions in the terminal)  --yes (no questions)  --version  --help
+set -uo pipefail
+APPDIR="${APPDIR:-$(dirname "$(readlink -f "$0")")}"
+PAY="$APPDIR/payload"
+DEST="$HOME/.local/share/wiresx"
+CLI=0; YES=0
+for a in "$@"; do
+  case "$a" in
+    --cli) CLI=1 ;;
+    --yes) YES=1; CLI=1 ;;
+    --version) cat "$PAY/share/VERSION"; exit 0 ;;
+    -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
+  esac
+done
+# Messages and dialogs from the AppImage itself (its yad, its message files)
+# shellcheck source=lib/common.sh
+. "$PAY/lib/common.sh"
+UI_CLASS=wiresx-lab-settings; UI_TITLE="$(_t ins_title)"
+# shellcheck source=lib/ui.sh
+. "$PAY/lib/ui.sh"
+VER=$(cat "$PAY/share/VERSION")
+ARCH=$(cat "$PAY/share/ARCH")
+if [ -t 0 ] && [ -t 1 ] && ! ui_have; then CLI=1; fi
+
+# No dialog tool and no terminal (double-clicked): open a terminal and ask there
+if [ "$CLI" = 0 ] && ! ui_have && [ -n "${APPIMAGE:-}" ]; then
+  for t in x-terminal-emulator gnome-terminal kgx konsole xfce4-terminal mate-terminal lxterminal qterminal xterm; do
+    command -v "$t" >/dev/null || continue
+    case "$t" in gnome-terminal|kgx) exec "$t" -- "$APPIMAGE" --cli ;; xfce4-terminal|mate-terminal) exec "$t" -x "$APPIMAGE" --cli ;; *) exec "$t" -e "$APPIMAGE" --cli ;; esac
+  done
+fi
+gui() { [ "$CLI" = 0 ] && ui_have; }
+say() { printf '%s\n' "$*"; }
+stop_with() { if gui; then ui_error "$1"; else say "[NG] $1" >&2; fi; exit 1; }
+ask() {   # $1 = text, $2 = yes button, $3 = no button → 0 for yes
+  [ "$YES" = 1 ] && return 0
+  if gui; then ui_question "$1" "$2" "$3"
+  else say ""; say "$1"; read -rp "[y/N] > " a || a=n; [ "${a,,}" = y ]; fi
+}
+inform() { if gui; then ui_info "$1"; else say ""; say "$1"; fi; }
+
+# ---- Checks before installing
+[ "$(uname -m)" = "$ARCH" ] || stop_with "$(_t ins_wrong_arch "$ARCH" "$(uname -m)")"
+[ -d /opt/wiresx-lab ] && stop_with "$(_t ins_pikit)"
+command -v python3 >/dev/null || stop_with "$(_t kit_need_python)"
+if [ "$ARCH" = aarch64 ] && [ "$(getconf PAGESIZE)" != 4096 ]; then
+  if tr -d '\0' </proc/device-tree/model 2>/dev/null | grep -q 'Raspberry Pi 5\|Compute Module 5'; then
+    PAGE_NOTE=$(_t ins_page_pi5)
+  else
+    stop_with "$(_t ins_page_other "$(getconf PAGESIZE)")"
+  fi
+fi
+DISP_NOTE=""
+if [ -z "${DISPLAY:-}" ]; then
+  if [ -n "${WAYLAND_DISPLAY:-}" ]; then DISP_NOTE=$(_t ins_no_xwayland); else DISP_NOTE=$(_t ins_no_display); fi
+fi
+
+OLD=""; [ -f "$DEST/share/VERSION" ] && OLD=$(cat "$DEST/share/VERSION")
+if [ "$OLD" = "$VER" ]; then intro=$(_t ins_reinstall "$VER" "$DEST")
+elif [ -n "$OLD" ]; then intro=$(_t ins_update "$OLD" "$VER" "$DEST")
+else intro=$(_t ins_new "$VER" "$DEST"); fi
+intro+=$'\n\n'"$(_t ins_what "$WINEPREFIX")"
+[ -n "${PAGE_NOTE:-}" ] && intro+=$'\n\n'"$PAGE_NOTE"
+[ -n "$DISP_NOTE" ] && intro+=$'\n\n'"$DISP_NOTE"
+ask "$intro" "$(_t ins_install)" "$(_t run_cancel)" || exit 0
+
+if wx_running; then
+  ask "$(_t ins_stop_wiresx)" "$(_t ins_stop_and_continue)" "$(_t run_cancel)" || exit 0
+  [ -x "$DEST/bin/wiresx" ] && "$DEST/bin/wiresx" --stop >/dev/null 2>&1
+  sleep 3
+fi
+
+# ---- Copy (into a new folder first, then swap, so a failure leaves the old one working)
+copy_files() {
+  mkdir -p "$(dirname "$DEST")" || return 1
+  rm -rf "$DEST.new"
+  cp -a "$PAY" "$DEST.new" || { rm -rf "$DEST.new"; return 1; }
+  if [ -f "$DEST/installed-files" ]; then cp -a "$DEST/installed-files" "$DEST.new/" || return 1; fi
+  if [ -d "$DEST" ]; then rm -rf "$DEST.old"; mv "$DEST" "$DEST.old" || return 1; fi
+  mv "$DEST.new" "$DEST" || { [ -d "$DEST.old" ] && mv "$DEST.old" "$DEST"; return 1; }
+  rm -rf "$DEST.old"
+  "$DEST/lib/menu.sh" install
+}
+say "$(_t ins_copying "$DEST")"
+if gui; then
+  ( copy_files 2>&1 && echo "OK" ) | ui_progress "$(_t ins_copying "$DEST")"
+else
+  copy_files
+fi
+[ -x "$DEST/bin/wiresx" ] || stop_with "$(_t ins_copy_failed "$DEST")"
+
+# ---- The WIRES-X folder (Wine prefix): create it, or update its settings
+say "$(_t ins_prefix)"
+mkdir -p "$LOGS"
+if gui; then
+  "$DEST/bin/wx-prefix" init 2>&1 | tee "$LOGS/install_prefix.log" | ui_progress "$(_t ins_prefix)"
+else
+  "$DEST/bin/wx-prefix" init 2>&1 | tee "$LOGS/install_prefix.log"
+fi
+[ -f "$WINEPREFIX/system.reg" ] || inform "$(_t ins_prefix_failed "$LOGS/install_prefix.log")"
+
+# ---- One-time settings that need the administrator password (shown as a list first)
+if "$DEST/bin/wx-root-tasks" --list >/dev/null 2>&1; then :; else
+  if [ "$YES" = 1 ]; then "$DEST/bin/wx-root-tasks" --list
+  elif gui; then "$DEST/bin/wx-root-tasks" </dev/null
+  else "$DEST/bin/wx-root-tasks"; fi
+fi
+
+# ---- Done. Install WIRES-X now?
+done_msg=$(_t ins_done "$VER")
+[ -n "$OLD" ] && done_msg=$(_t ins_updated "$VER")
+if [ -f "$LAB/wiresx.path" ] && [ -f "$(cat "$LAB/wiresx.path")" ]; then
+  inform "$done_msg"$'\n\n'"$(_t ins_done_installed)"
+elif [ "$YES" = 1 ]; then
+  say "$done_msg"; say "$(_t ins_done_next)"
+elif ask "$done_msg"$'\n\n'"$(_t ins_ask_wiresx)" "$(_t ins_install_wiresx_now)" "$(_t set_later)"; then
+  if gui; then setsid -f "$DEST/bin/wx-install-wiresx" --gui </dev/null >/dev/null 2>&1
+  else "$DEST/bin/wx-install-wiresx"; fi
+else
+  inform "$(_t ins_done_next)"
+fi
+exit 0

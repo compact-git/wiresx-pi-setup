@@ -1,0 +1,64 @@
+diff --git a/dlls/comctl32/listview.c b/dlls/comctl32/listview.c
+index 9191aef..6bbc4ea 100644
+--- a/dlls/comctl32/listview.c
++++ b/dlls/comctl32/listview.c
+@@ -6695,6 +6695,10 @@ static BOOL LISTVIEW_GetItemT(const LISTVIEW_INFO *infoPtr, LPLVITEMW lpLVItem,
+ 	    dispInfo.item.mask = lpLVItem->mask & ~LVIF_PARAM;
+ 	    dispInfo.item.iItem = lpLVItem->iItem;
+ 	    dispInfo.item.iSubItem = lpLVItem->iSubItem;
++	    /* Apps that only fill iImage for column 0 must not get image 0 drawn
++	     * on every subitem (matches Windows, wiresx-pi-lab) */
++	    if (lpLVItem->iSubItem)
++	        dispInfo.item.iImage = I_IMAGECALLBACK;
+ 	    if (lpLVItem->mask & LVIF_TEXT)
+ 	    {
+ 		if (lpLVItem->mask & LVIF_NORECOMPUTE)
+diff --git a/dlls/msgsm32.acm/msgsm32.c b/dlls/msgsm32.acm/msgsm32.c
+index 002604f..8aabde8 100644
+--- a/dlls/msgsm32.acm/msgsm32.c
++++ b/dlls/msgsm32.acm/msgsm32.c
+@@ -276,8 +276,11 @@ static	LRESULT	GSM_FormatSuggest(PACMDRVFORMATSUGGEST adfs)
+         adfs->pwfxDst->nAvgBytesPerSec = adfs->pwfxDst->nSamplesPerSec * 2;
+         break;
+     case WAVE_FORMAT_GSM610:
+-        if (adfs->pwfxDst->cbSize < sizeof(WORD))
++        /* Windows fills in cbSize itself; callers may pass a zeroed
++         * destination (wiresx-pi-lab) */
++        if (adfs->cbwfxDst < sizeof(GSM610WAVEFORMAT))
+             return ACMERR_NOTPOSSIBLE;
++        adfs->pwfxDst->cbSize = sizeof(WORD);
+         adfs->pwfxDst->nBlockAlign = 65;
+         adfs->pwfxDst->nAvgBytesPerSec = adfs->pwfxDst->nSamplesPerSec * 65 / 320;
+         ((GSM610WAVEFORMAT*)adfs->pwfxDst)->wSamplesPerBlock = 320;
+diff --git a/dlls/wininet/http.c b/dlls/wininet/http.c
+index 48bfe35..aff7875 100644
+--- a/dlls/wininet/http.c
++++ b/dlls/wininet/http.c
+@@ -3702,6 +3702,13 @@ static DWORD HTTP_HttpQueryInfoW(http_request_t *request, DWORD dwInfoLevel,
+         break;
+     case HTTP_QUERY_RAW_HEADERS_CRLF:
+         {
++            if (requested_index)
++            {
++                /* Windows: these levels have a single instance; a non-zero
++                 * index fails, which ends header-enumeration loops (wiresx-pi-lab) */
++                LeaveCriticalSection( &request->headers_section );
++                return ERROR_HTTP_HEADER_NOT_FOUND;
++            }
+             LPWSTR headers;
+             DWORD len = 0;
+             DWORD res = ERROR_INVALID_PARAMETER;
+@@ -3736,6 +3743,13 @@ static DWORD HTTP_HttpQueryInfoW(http_request_t *request, DWORD dwInfoLevel,
+         }
+     case HTTP_QUERY_RAW_HEADERS:
+         {
++            if (requested_index)
++            {
++                /* Windows: these levels have a single instance; a non-zero
++                 * index fails, which ends header-enumeration loops (wiresx-pi-lab) */
++                LeaveCriticalSection( &request->headers_section );
++                return ERROR_HTTP_HEADER_NOT_FOUND;
++            }
+             LPWSTR headers;
+             DWORD len;
+ 

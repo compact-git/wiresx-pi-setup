@@ -1,0 +1,80 @@
+diff --git a/dlls/user32/edit.c b/dlls/user32/edit.c
+index 9607cec..8109c22 100644
+--- a/dlls/user32/edit.c
++++ b/dlls/user32/edit.c
+@@ -2523,6 +2523,29 @@ static INT EDIT_EM_GetLine(EDITSTATE *es, INT line, LPWSTR dst, BOOL unicode)
+  *	EM_GETSEL
+  *
+  */
++/* ANSI edit controls on DBCS code pages: Windows reports and accepts
++ * selection positions in bytes (Delphi's TEdit.SelStart etc. rely on it). */
++static BOOL edit_ansi_dbcs(void)
++{
++    CPINFO info;
++    return GetCPInfo( CP_ACP, &info ) && info.MaxCharSize > 1;
++}
++
++static UINT edit_char_to_byte( EDITSTATE *es, UINT pos )
++{
++    UINT len = get_text_length( es );
++    if (pos > len) pos = len;
++    return pos ? WideCharToMultiByte( CP_ACP, 0, es->text, pos, NULL, 0, NULL, NULL ) : 0;
++}
++
++static UINT edit_byte_to_char( EDITSTATE *es, UINT pos )
++{
++    UINT i, bytes = 0, len = get_text_length( es );
++    for (i = 0; i < len && bytes < pos; i++)
++        bytes += WideCharToMultiByte( CP_ACP, 0, es->text + i, 1, NULL, 0, NULL, NULL );
++    return i;
++}
++
+ static LRESULT EDIT_EM_GetSel(const EDITSTATE *es, PUINT start, PUINT end)
+ {
+ 	UINT s = es->selection_start;
+@@ -4592,10 +4615,26 @@ LRESULT EditWndProc_common( HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, B
+ 
+ 	switch (msg) {
+ 	case EM_GETSEL:
+-		result = EDIT_EM_GetSel(es, (PUINT)wParam, (PUINT)lParam);
++		if (!unicode && edit_ansi_dbcs())
++		{
++			UINT s, e;
++			EDIT_EM_GetSel(es, &s, &e);
++			s = edit_char_to_byte(es, s);
++			e = edit_char_to_byte(es, e);
++			if (wParam) *(PUINT)wParam = s;
++			if (lParam) *(PUINT)lParam = e;
++			result = MAKELONG(s, e);
++		}
++		else
++			result = EDIT_EM_GetSel(es, (PUINT)wParam, (PUINT)lParam);
+ 		break;
+ 
+ 	case EM_SETSEL:
++		if (!unicode && edit_ansi_dbcs())
++		{
++			if ((INT)wParam >= 0) wParam = edit_byte_to_char(es, wParam);
++			if ((INT)lParam >= 0) lParam = edit_byte_to_char(es, lParam);
++		}
+ 		EDIT_EM_SetSel(es, wParam, lParam, FALSE);
+ 		EDIT_EM_ScrollCaret(es);
+ 		result = 1;
+diff --git a/dlls/user32/message.c b/dlls/user32/message.c
+index 73b4182..dd87401 100644
+--- a/dlls/user32/message.c
++++ b/dlls/user32/message.c
+@@ -796,6 +796,13 @@ BOOL WINAPI IsDialogMessageA( HWND hwndDlg, LPMSG pmsg )
+     MSG msg = *pmsg;
+ 
+     mapping = is_cjk() ? WMCHAR_MAP_ISDIALOGMESSAGE : WMCHAR_MAP_NOMAPPING;
++    /* A DBCS lead byte must only be stored when the message is for this dialog.
++     * Otherwise the lead byte is swallowed here (we return TRUE), and the
++     * application dispatches the trail byte alone to the real target window,
++     * which corrupts Japanese text typed into edit controls of another dialog. */
++    if (mapping != WMCHAR_MAP_NOMAPPING && msg.message == WM_CHAR && IsWindow( hwndDlg ) &&
++        hwndDlg != msg.hwnd && !IsChild( hwndDlg, msg.hwnd ))
++        return FALSE;
+     if (!map_wparam_AtoW( msg.message, &msg.wParam, mapping ))
+         return TRUE;
+     return IsDialogMessageW( hwndDlg, &msg );

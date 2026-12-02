@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# "WIRES-X Settings" window (from the menu)
+#   start at login, watchdog (crash / freeze), no sleep while running, device (HRI-200 / PDN), screen language
+set -uo pipefail
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+UI_CLASS=wiresx-lab-settings; UI_TITLE="$(_t set_title)"; UI_ICON=preferences-system
+# shellcheck source=../lib/ui.sh
+. "$WX_ROOT/lib/ui.sh"
+if ! ui_have; then
+  "$WX_BIN/wx-autostart" status
+  _tl set_no_dialog_tool
+  exit 1
+fi
+DEVCONF="$WX_CONF_DIR/device.conf"
+UICONF="$WX_CONF_DIR/ui.conf"
+AS="$WX_BIN/wx-autostart"
+
+reg_label() { case "$1" in hri200) _t set_reg_hri ;; pdn) _t set_reg_pdn ;; *) _t set_reg_both ;; esac; }
+HAVE_H=0; HAVE_P=0
+connected() {
+  local names=()
+  HAVE_H=0; HAVE_P=0
+  wx_have_hri && HAVE_H=1
+  wx_have_pdn && HAVE_P=1
+  [ $HAVE_H = 1 ] && names+=("HRI-200"); [ $HAVE_P = 1 ] && names+=("$(_t run_pdn_cable)")
+  if [ ${#names[@]} -gt 0 ]; then echo "${names[*]}"; else _t set_none; fi
+}
+
+# Register ports now (buttons)
+switch_ports() {   # $1 = hri200 / pdn
+  if wx_running; then
+    ui_question "$(_t set_stop_first)" "$(_t set_stop_and_switch)" "$(_t run_cancel)" || return 0
+    "$WX_BIN/wiresx" --stop >/dev/null 2>&1; sleep 2
+  fi
+  "$WX_BIN/wx-prefix" ports --use "$1" 2>&1 | ui_progress "$(_t set_switching "$(reg_label "$1")")"
+  if ui_question "$(_t set_switched_start "$(reg_label "$1")")" "$(_t inst_start_now)" "$(_t set_later)"; then
+    setsid -f "$WX_BIN/wiresx" --device "$1" >/dev/null 2>&1
+    return 1      # close the window
+  fi
+  return 0
+}
+
+# What the entries will be the next time WIRES-X starts (the same rules as wiresx)
+next_use() {
+  case "$1" in
+    hri200|pdn) echo "$1" ;;
+    *) if [ "$HAVE_H" = 1 ] && [ "$HAVE_P" = 1 ]; then echo ask
+       elif [ "$HAVE_H" = 1 ]; then echo hri200
+       elif [ "$HAVE_P" = 1 ]; then echo pdn
+       else echo both; fi ;;
+  esac
+}
+# yad combo values: "a!b!^c" (^ = selected)
+combo() {   # $1 = selected index, then the labels
+  local sel="$1" i=0 res="" x; shift
+  for x in "$@"; do [ "$i" = "$sel" ] && x="^$x"; res+="${res:+!}$x"; i=$((i + 1)); done
+  echo "$res"
+}
+index_of() {   # $1 = value, then the labels → index
+  local v="$1" i=0 x; shift
+  for x in "$@"; do [ "$x" = "$v" ] && { echo "$i"; return; }; i=$((i + 1)); done
+  echo 0
+}
+
+while :; do
+  AUTOSTART=off; WATCHDOG=off; WX_DEVICE=auto; HANG_MIN=3; HANG_ACTION=restart; STARTUP_MIN=5; INHIBIT_SLEEP=on
+  # shellcheck disable=SC1090
+  [ -f "$WX_CONF_DIR/autostart.conf" ] && . "$WX_CONF_DIR/autostart.conf"
+  # shellcheck disable=SC1090
+  [ -f "$DEVCONF" ] && . "$DEVCONF"
+  UL=auto; [ -f "$UICONF" ] && UL=$(sed -n 's/^WX_UI_LANG="\{0,1\}\([a-z]*\)"\{0,1\}$/\1/p' "$UICONF" | tail -1); UL=${UL:-auto}
+
+  MINS=("$(_t set_never)" 3 5 10 15 30 60); MIN_LABELS=()
+  for m in "${MINS[@]}"; do [ "$m" = "${MINS[0]}" ] && MIN_LABELS+=("$m") || MIN_LABELS+=("$(_t set_minutes "$m")"); done
+  case "$HANG_MIN" in off|0) hsel=0 ;; *) hsel=$(index_of "$HANG_MIN" "${MINS[@]}") ;; esac
+  case "$HANG_MIN" in off|0|3|5|10|15|30|60) ;; *) MINS+=("$HANG_MIN"); MIN_LABELS+=("$(_t set_minutes "$HANG_MIN")"); hsel=$((${#MINS[@]} - 1)) ;; esac
+  ACTS=(restart notify log); ACT_LABELS=("$(_t as_act_restart)" "$(_t as_act_notify)" "$(_t as_act_log)")
+  STARTS=(3 5 10 15); START_LABELS=(); for m in "${STARTS[@]}"; do START_LABELS+=("$(_t set_minutes "$m")"); done
+  case "$STARTUP_MIN" in 3|5|10|15) ;; *) STARTS+=("$STARTUP_MIN"); START_LABELS+=("$(_t set_minutes "$STARTUP_MIN")") ;; esac
+  DEVS=(auto hri200 pdn); DEV_LABELS=("$(_t set_auto)" "HRI-200" "PDN")
+  LANGS=(auto ja en); LANG_LABELS=("$(_t set_auto)" "日本語" "English")
+
+  cur=$("$WX_BIN/wx-prefix" ports --status 2>/dev/null || echo both)
+  now_devs=$(connected)
+  nxt=$(next_use "$WX_DEVICE")
+  case "$nxt" in
+    ask)  next_msg=$(_t set_next_ask) ;;
+    "$cur") next_msg="" ;;
+    *)    next_msg=$(_t set_next_switch "$(reg_label "$nxt")") ;;
+  esac
+  info="$(_t set_device_info "$now_devs" "$(reg_label "$cur")")${next_msg:+
+$next_msg}"
+
+  if ui_yad; then
+    tf() { [ "$1" = on ] && echo TRUE || echo FALSE; }
+    out=$(_yad --form --width=660 --separator="|" --text="$(_esc "$(_t set_intro)")" \
+      --field="$(_esc "$(_t set_f_autostart)"):CHK" "$(tf "$AUTOSTART")" \
+      --field="$(_esc "$(_t set_f_watchdog)"):CHK" "$(tf "$WATCHDOG")" \
+      --field="$(_esc "$(_t set_f_hang)"):CB" "$(combo "$hsel" "${MIN_LABELS[@]}")" \
+      --field="$(_esc "$(_t set_f_action)"):CB" "$(combo "$(index_of "$HANG_ACTION" "${ACTS[@]}")" "${ACT_LABELS[@]}")" \
+      --field="$(_esc "$(_t set_f_hang_note)"):LBL" "" \
+      --field="$(_esc "$(_t set_f_startup)"):CB" "$(combo "$(index_of "$STARTUP_MIN" "${STARTS[@]}")" "${START_LABELS[@]}")" \
+      --field="$(_esc "$(_t set_f_inhibit)"):CHK" "$(tf "$INHIBIT_SLEEP")" \
+      --field="$(_esc "$(_t set_f_device)"):CB" "$(combo "$(index_of "$WX_DEVICE" "${DEVS[@]}")" "${DEV_LABELS[@]}")" \
+      --field="$(_esc "$info"):LBL" "" \
+      --field="$(_esc "$(_t set_f_lang)"):CB" "$(combo "$(index_of "$UL" "${LANGS[@]}")" "${LANG_LABELS[@]}")" \
+      --button="$(_t set_btn_hri):2" --button="$(_t set_btn_pdn):4" --button="$(_t ui_cancel):1" --button="$(_t ui_ok):0"); rc=$?
+    case $rc in
+      2) switch_ports hri200 || exit 0; continue ;;
+      4) switch_ports pdn || exit 0; continue ;;
+      0) ;;
+      *) exit 0 ;;
+    esac
+    IFS='|' read -r f_auto f_watch f_hang f_act _ f_start f_inh f_dev _ f_lang _ <<<"$out"
+  else
+    # zenity: check boxes become Yes / No lists
+    yn() { if [ "$1" = on ]; then echo "$(_t ui_yes)|$(_t ui_no)"; else echo "$(_t ui_no)|$(_t ui_yes)"; fi; }
+    first() { local sel="$1" i=0 x rest="" s=""; shift; for x in "$@"; do if [ "$i" = "$sel" ]; then s="$x"; else rest+="|$x"; fi; i=$((i + 1)); done; echo "$s$rest"; }
+    out=$(_zen --forms --width=600 --text="$(_t set_intro)
+$info" --separator="|" \
+      --add-combo="$(_t set_f_autostart)" --combo-values="$(yn "$AUTOSTART")" \
+      --add-combo="$(_t set_f_watchdog)" --combo-values="$(yn "$WATCHDOG")" \
+      --add-combo="$(_t set_f_hang)" --combo-values="$(first "$hsel" "${MIN_LABELS[@]}")" \
+      --add-combo="$(_t set_f_action)" --combo-values="$(first "$(index_of "$HANG_ACTION" "${ACTS[@]}")" "${ACT_LABELS[@]}")" \
+      --add-combo="$(_t set_f_startup)" --combo-values="$(first "$(index_of "$STARTUP_MIN" "${STARTS[@]}")" "${START_LABELS[@]}")" \
+      --add-combo="$(_t set_f_inhibit)" --combo-values="$(yn "$INHIBIT_SLEEP")" \
+      --add-combo="$(_t set_f_device)" --combo-values="$(first "$(index_of "$WX_DEVICE" "${DEVS[@]}")" "${DEV_LABELS[@]}")" \
+      --add-combo="$(_t set_f_lang)" --combo-values="$(first "$(index_of "$UL" "${LANGS[@]}")" "${LANG_LABELS[@]}")") || exit 0
+    IFS='|' read -r f_auto f_watch f_hang f_act f_start f_inh f_dev f_lang <<<"$out"
+    [ "$f_auto" = "$(_t ui_yes)" ] && f_auto=TRUE || f_auto=FALSE
+    [ "$f_watch" = "$(_t ui_yes)" ] && f_watch=TRUE || f_watch=FALSE
+    [ "$f_inh" = "$(_t ui_yes)" ] && f_inh=TRUE || f_inh=FALSE
+    # zenity returns an empty value when a list was not touched
+    [ -n "$f_hang" ] || f_hang="${MIN_LABELS[$hsel]}"
+    [ -n "$f_act" ] || f_act="${ACT_LABELS[$(index_of "$HANG_ACTION" "${ACTS[@]}")]}"
+    [ -n "$f_start" ] || f_start="${START_LABELS[$(index_of "$STARTUP_MIN" "${STARTS[@]}")]}"
+    [ -n "$f_dev" ] || f_dev="${DEV_LABELS[$(index_of "$WX_DEVICE" "${DEVS[@]}")]}"
+    [ -n "$f_lang" ] || f_lang="${LANG_LABELS[$(index_of "$UL" "${LANGS[@]}")]}"
+  fi
+
+  msg=()
+  if [ "$f_auto" = TRUE ]; then [ "$AUTOSTART" = on ] || { "$AS" on >/dev/null; msg+=("$(_t as_st_autostart "$(_t as_on)")"); }
+  else [ "$AUTOSTART" = off ] || { "$AS" off >/dev/null; msg+=("$(_t as_st_autostart "$(_t as_off)")"); }; fi
+  if [ "$f_watch" = TRUE ]; then
+    if [ "$WATCHDOG" != on ]; then
+      "$AS" watchdog on >/dev/null; msg+=("$(_t as_st_watchdog "$(_t as_on)")")
+      setsid -f "$AS" run >/dev/null 2>&1 </dev/null   # start watching now
+    fi
+  else [ "$WATCHDOG" = off ] || { "$AS" watchdog off >/dev/null; msg+=("$(_t as_st_watchdog "$(_t as_off)")"); }; fi
+  i=$(index_of "$f_hang" "${MIN_LABELS[@]}"); nh="${MINS[$i]}"; [ "$i" = 0 ] && nh=off
+  if [ "$nh" != "$HANG_MIN" ] && ! { [ "$nh" = off ] && [ "$HANG_MIN" = 0 ]; }; then
+    "$AS" hang "$nh" >/dev/null; msg+=("$(_t set_changed_hang "$f_hang")")
+  fi
+  na="${ACTS[$(index_of "$f_act" "${ACT_LABELS[@]}")]}"
+  [ "$na" != "$HANG_ACTION" ] && { "$AS" hang-action "$na" >/dev/null; msg+=("$(_t as_set_action "$f_act")"); }
+  ns="${STARTS[$(index_of "$f_start" "${START_LABELS[@]}")]}"
+  [ "$ns" != "$STARTUP_MIN" ] && { "$AS" startup-wait "$ns" >/dev/null; msg+=("$(_t as_set_startup "$ns")"); }
+  ni=off; [ "$f_inh" = TRUE ] && ni=on
+  [ "$ni" != "$INHIBIT_SLEEP" ] && { "$AS" inhibit "$ni" >/dev/null; msg+=("$(_t as_st_inhibit "$([ "$ni" = on ] && _t as_on || _t as_off)")"); }
+  nd="${DEVS[$(index_of "$f_dev" "${DEV_LABELS[@]}")]}"
+  if [ "$nd" != "$WX_DEVICE" ]; then
+    mkdir -p "$WX_CONF_DIR"; echo "WX_DEVICE=\"$nd\"" >"$DEVCONF"
+    msg+=("$(_t set_changed_device "$f_dev")")
+  fi
+  nl="${LANGS[$(index_of "$f_lang" "${LANG_LABELS[@]}")]}"
+  if [ "$nl" != "$UL" ]; then
+    mkdir -p "$WX_CONF_DIR"; echo "WX_UI_LANG=\"$nl\"" >"$UICONF"
+    msg+=("$(_t set_changed_lang "$f_lang")")
+  fi
+  [ ${#msg[@]} -gt 0 ] && ui_info "$(printf '%s\n' "${msg[@]}")"
+  exit 0
+done

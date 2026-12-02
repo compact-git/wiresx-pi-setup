@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=WIRES-X Environment Check
+Name[ja]=WIRES-X 環境チェック
+Comment=Checks the setup. Also analyzes logs, tests connections and creates reports
+Comment[ja]=環境を確認します。ログの解析・接続の試験・レポート作成もできます
+Exec=@BIN@/wx-term wx-check menu
+Icon=utilities-system-monitor
+Terminal=false
+Categories=X-WIRES-X;HamRadio;System;
