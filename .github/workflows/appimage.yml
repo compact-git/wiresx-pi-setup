@@ -108,6 +108,12 @@ jobs:
           非公式のキットです。八重洲無線株式会社とは関係ありません。無保証です。WIRES-X は含まれません。
           Unofficial; not affiliated with YAESU MUSEN CO., LTD. No warranty. WIRES-X is not included.
           EOF
-          gh release create "$GITHUB_REF_NAME" --title "WIRES-X Linux Kit $VER (AppImage)" --notes-file notes.md \
-            dist/WIRES-X-Setup_*.AppImage dist/*.buildinfo dist/wine-10.0.tar.xz dist/wine-10.0-wiresx-patches.tar.gz \
-            dist/yad-14.1-source.tar.gz dist/SHA256SUMS
+          FILES=(dist/WIRES-X-Setup_*.AppImage dist/*.buildinfo dist/wine-10.0.tar.xz dist/wine-10.0-wiresx-patches.tar.gz
+                 dist/yad-14.1-source.tar.gz dist/SHA256SUMS)
+          # The release may already exist (made on the GitHub website together with the tag): fill it in
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --title "WIRES-X Linux Kit $VER (AppImage)" --notes-file notes.md
+            gh release upload "$GITHUB_REF_NAME" --clobber "${FILES[@]}"
+          else
+            gh release create "$GITHUB_REF_NAME" --title "WIRES-X Linux Kit $VER (AppImage)" --notes-file notes.md "${FILES[@]}"
+          fi
