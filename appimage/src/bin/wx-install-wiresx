@@ -124,7 +124,8 @@ fi
 
 wx_display_fix
 [ -n "${DISPLAY:-}" ] || fail "$(_t run_no_display)"
-[ -f "$WINEPREFIX/system.reg" ] || "$WX_BIN/wx-prefix" init
+if [ -f "$WINEPREFIX/system.reg" ]; then "$WX_BIN/wx-prefix" update || fail "$(_t inst_prefix_failed "$LOGS/wineboot.log")"
+else "$WX_BIN/wx-prefix" init || fail "$(_t inst_prefix_failed "$LOGS/wineboot.log")"; fi
 # Keep the installer's shortcut (.lnk) off your desktop
 "$WX_BIN/wx-prefix" desktop >/dev/null 2>&1 || true
 

@@ -222,6 +222,8 @@ run() {
   exec 9>"$WX_STATE_DIR/autostart.lock"
   flock -n 9 || exit 0                    # only one at a time
   sleep 15                                # let the desktop get ready
+  # When the setup continues after a restart (wx-resume), wait until it is done (at most 10 minutes)
+  for _ in $(seq 1 120); do wx_resume_pending || break; sleep 5; done
   if [ "$AUTOSTART" = on ] && installed && ! wx_running; then
     wait_device
     log "$(_t as_log_autostart)"

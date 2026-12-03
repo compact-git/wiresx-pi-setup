@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Japanese input for WIRES-X (Wine): what is in place, and keeping the keyboard layout right
+
+  wx-input status
+      Print key=value lines:
+        session  x11 / wayland / tty / unknown   (Wine gets Japanese input only through XIM;
+                                                  on Wayland desktops it often does not arrive)
+        im       fcitx5 / fcitx / ibus / none    (the input method that is running)
+        xim      the XIM servers on the screen, or none (Wine needs one, e.g. fcitx)
+        xkb      the keyboard layout the screen uses now (setxkbmap -query)
+        syskb    the system keyboard layout (/etc/default/keyboard XKBLAYOUT)
+        fcitx    the layout of fcitx5's current group (Default Layout in ~/.config/fcitx5/profile)
+  wx-input fix-layout
+      On an X11 desktop fcitx5 applies its own group layout. When that is "us" but the system
+      keyboard is another layout (e.g. jp), the Hankaku/Zenkaku key types ` instead of switching.
+      Set fcitx5's group to the system layout, through fcitx5's own D-Bus interface (fcitx5 keeps
+      running, so programs connected to it, such as WIRES-X, are not affected).
+      Prints one line: fixed <old> <new> / ok / skip <reason>. Exit 1 when it could not be changed.
+
+Never stops or restarts the input method: doing so while WIRES-X is connected freezes the desktop.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+WXWIN = os.path.join(HERE, "..", "share", "x11", "wxwin.py")
+FCITX = ["busctl", "--user", "--json=short", "call", "org.fcitx.Fcitx5", "/controller", "org.fcitx.Fcitx.Controller1"]
+
+
+def run(cmd, timeout=10):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+
+
+def running(name):
+    return run(["pgrep", "-u", str(os.getuid()), "-x", name])[0] == 0
+
+
+def session():
+    t = os.environ.get("XDG_SESSION_TYPE", "")
+    if t in ("x11", "wayland"):
+        return t
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return "wayland"
+    if os.environ.get("DISPLAY"):
+        return "x11"
+    return t or "unknown"
+
+
+def input_method():
+    for n in ("fcitx5", "fcitx", "ibus-daemon"):
+        if running(n):
+            return n.replace("-daemon", "")
+    return "none"
+
+
+def xim():
+    if not os.environ.get("DISPLAY"):
+        return "none"
+    rc, out = run([sys.executable or "python3", WXWIN, "xim"])
+    return out.strip() if rc == 0 and out.strip() else "none"
+
+
+def xkb():
+    if not os.environ.get("DISPLAY") or not shutil.which("setxkbmap"):
+        return ""
+    m = re.search(r"^layout:\s*(\S+)", run(["setxkbmap", "-query"])[1], re.M)
+    return m.group(1) if m else ""
+
+
+def syskb():
+    """(layout, variant) of the first layout in /etc/default/keyboard"""
+    vals = {}
+    try:
+        for line in open("/etc/default/keyboard", encoding="utf-8", errors="replace"):
+            m = re.match(r'\s*(XKBLAYOUT|XKBVARIANT)\s*=\s*"?([^"\n]*)"?', line)
+            if m:
+                vals[m.group(1)] = m.group(2).strip()
+    except OSError:
+        pass
+    lay = vals.get("XKBLAYOUT", "").split(",")[0].strip()
+    var = vals.get("XKBVARIANT", "").split(",")[0].strip()
+    return lay, var
+
+
+def fcitx_call(method, *args):
+    if not shutil.which("busctl"):
+        return None
+    rc, out = run(FCITX + [method] + list(args))
+    if rc != 0:
+        return None
+    if not out.strip():
+        return []           # a method without a reply (SetInputMethodGroupInfo)
+    try:
+        return json.loads(out).get("data")
+    except ValueError:
+        return None
+
+
+def fcitx_group():
+    """(group name, default layout, [(input method, layout), ...]) or None"""
+    g = fcitx_call("CurrentInputMethodGroup")
+    if not g:
+        return None
+    info = fcitx_call("InputMethodGroupInfo", "s", g[0])
+    if not info or len(info) < 2:
+        return None
+    return g[0], info[0], [tuple(e) for e in info[1]]
+
+
+def status():
+    lay, var = syskb()
+    grp = fcitx_group() if running("fcitx5") else None
+    print(f"session={session()}")
+    print(f"im={input_method()}")
+    print(f"xim={xim()}")
+    print(f"xkb={xkb()}")
+    print(f"syskb={lay}{'-' + var if var else ''}")
+    print(f"fcitx={grp[1] if grp else ''}")
+    return 0
+
+
+def fix_layout():
+    if not running("fcitx5"):
+        print("skip no-fcitx5")
+        return 0
+    lay, var = syskb()
+    if not lay:
+        print("skip no-system-layout")
+        return 0
+    want = f"{lay}-{var}" if var else lay
+    grp = fcitx_group()
+    if not grp:
+        print("skip fcitx5-dbus")
+        return 1
+    name, cur, entries = grp
+    if cur == want:
+        print("ok")
+        return 0
+    if cur not in ("us", ""):
+        print(f"skip chosen-{cur}")     # the user picked another layout on purpose
+        return 0
+    new = [(f"keyboard-{want}" if im == f"keyboard-{cur or 'us'}" else im, l) for im, l in entries]
+    args = ["SetInputMethodGroupInfo", "ssa(ss)", name, want, str(len(new))]
+    for im, l in new:
+        args += [im, l]
+    if fcitx_call(*args) is None:
+        print("skip fcitx5-dbus")
+        return 1
+    # Apply it to the screen now as well (fcitx5 uses the new group from the next switch on)
+    if session() == "x11" and os.environ.get("DISPLAY") and shutil.which("setxkbmap"):
+        run(["setxkbmap", lay] + (["-variant", var] if var else []))
+    print(f"fixed {cur or 'us'} {want}")
+    return 0
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "status":
+        return status()
+    if len(argv) >= 2 and argv[1] == "fix-layout":
+        return fix_layout()
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

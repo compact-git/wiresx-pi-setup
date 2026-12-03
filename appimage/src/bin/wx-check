@@ -515,14 +515,27 @@ def check_env(quick=False):
     else:
         c.add("OK" if st == "x11" or disp else "INFO", G("desktop"), T("chk_session", st, de, disp or "-"),
               detail=T("chk_wayland_note") if st == "wayland" else "")
-    im = ""
-    for name, key in (("fcitx5", "fcitx"), ("fcitx", "fcitx"), ("ibus-daemon", "ibus")):
-        if run(["pgrep", "-u", str(os.getuid()), "-x", name], 5)[0] == 0:
-            im = key
-            break
+    # Japanese input reaches Wine only through XIM (wx-input status)
+    inp = {}
+    for line in run([kit("wx-input"), "status"], 20)[1].splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            inp[k] = v
+    im = inp.get("im", "none")
     xm = os.environ.get("XMODIFIERS", "")
-    if im:
-        c.add("OK", G("desktop"), T("chk_im", im, xm or T("chk_im_filled", im)))
+    if im != "none":
+        key = "ibus" if im == "ibus" else "fcitx"
+        c.add("OK", G("desktop"), T("chk_im", im, xm or T("chk_im_filled", key)))
+        xim = inp.get("xim", "none")
+        if xim == "none":
+            c.add("WARN", G("desktop"), T("chk_xim_none", im),
+                  fix=T("chk_xim_fix_wayland") if inp.get("session") == "wayland" else T("chk_xim_fix", im))
+        else:
+            c.add("OK", G("desktop"), T("chk_xim", xim))
+        sk, fl = inp.get("syskb", ""), inp.get("fcitx", "")
+        if im == "fcitx5" and sk and fl in ("us", "") and fl != sk and inp.get("session") == "x11":
+            c.add("WARN", G("desktop"), T("chk_layout", fl or "us", sk), fix=T("chk_layout_fix"),
+                  action=[kit("wx-input"), "fix-layout"], action_label=T("chk_layout_btn"))
     elif wl.startswith("ja"):
         c.add("INFO", G("desktop"), T("chk_im_none"))
     # --- autostart / watchdog

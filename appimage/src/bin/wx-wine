@@ -28,6 +28,10 @@ fi
 
 RUNNER=()
 if [ "$(uname -m)" != x86_64 ]; then
+  if [ -z "${WX_BOX64:-}" ] && [ "$(getconf PAGESIZE)" != 4096 ]; then
+    _tl wine_pagesize "$(getconf PAGESIZE)" >&2
+    exit 125
+  fi
   B="${WX_BOX64:-$WX_RUNTIME/box64/box64}"
   [ -x "$B" ] || { _tl wine_box64_missing "$B" >&2; exit 127; }
   RUNNER=("$B")

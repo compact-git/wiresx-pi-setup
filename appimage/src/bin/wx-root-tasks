@@ -10,6 +10,9 @@
 #            and let you read the HRI-200's HID (WIRES-X uses it to find the HRI-200)
 #   locale … create the language WIRES-X needs (ja_JP.UTF-8 for the Japanese WIRES-X)
 #   kernel … Raspberry Pi 5 only: use the 4K page kernel (box64 needs it); restart afterwards
+#   x11    … Raspberry Pi OS only: use the X11 desktop instead of Wayland (Japanese input reaches Wine only
+#            through XIM, which does not work on the Wayland desktop); restart afterwards
+# After kernel / x11, the setup continues at the next login (wx-resume).
 set -uo pipefail
 # shellcheck source=../lib/common.sh
 . "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
@@ -23,6 +26,17 @@ WL=$(wx_wine_lang)
 mkdir -p "$LAB" "$LOGS" "$WX_STATE_DIR"
 
 os_like() { . /etc/os-release 2>/dev/null; echo " ${ID:-} ${ID_LIKE:-} "; }
+# Raspberry Pi OS set to a Wayland desktop (labwc / wayfire), switchable with raspi-config
+pi_wayland() {
+  command -v raspi-config >/dev/null || return 1
+  grep -q 'do_wayland' "$(command -v raspi-config)" 2>/dev/null || return 1
+  local c=/etc/lightdm/lightdm.conf re='^[[:space:]]*(user-session|autologin-session)[[:space:]]*='
+  if [ -f "$c" ] && grep -Eq "$re" "$c"; then
+    grep -Eq "$re.*(labwc|wayfire)" "$c"
+    return
+  fi
+  [ "${XDG_SESSION_TYPE:-}" = wayland ] || [ -n "${WAYLAND_DISPLAY:-}" ]
+}
 boot_config() { if [ -f /boot/firmware/config.txt ]; then echo /boot/firmware/config.txt; elif [ -f /boot/config.txt ]; then echo /boot/config.txt; fi; }
 
 rule_text() {
@@ -81,6 +95,10 @@ printf '\\n# wiresx: kernel8 (box64/Wine need a 4K page kernel on Pi 5)\\n[pi5]\
       fi
     fi
   fi
+  if pi_wayland; then
+    TASKS+=("x11|$(_t root_task_x11)")
+    CMDS[x11]="raspi-config nonint do_wayland W1"
+  fi
 }
 
 script_for() {   # chosen ids → shell script
@@ -99,6 +117,7 @@ after_notes() {   # chosen ids → what to do afterwards
     case "$id" in
       group) notes+="$(_t root_after_group)"$'\n' ;;
       kernel) notes+="$(_t root_after_kernel)"$'\n' ;;
+      x11) notes+="$(_t root_after_x11)"$'\n' ;;
     esac
   done
   printf '%s' "$notes"
@@ -135,6 +154,24 @@ run_root() {   # chosen ids
   rm -f "$f"
   return "$rc"
 }
+# Settings that work only after a restart: continue the setup at the next login, and offer to restart now
+need_reboot() {   # chosen ids → those that need a restart
+  local id; for id in "$@"; do case "$id" in kernel|x11) echo "$id" ;; esac; done
+}
+after_done() {   # chosen ids (done)
+  local rb; rb=$(need_reboot "$@")
+  if [ -n "$rb" ]; then
+    # shellcheck disable=SC2086
+    "$WX_BIN/wx-resume" --arm $rb
+  fi
+  if ui_have && [ ! -t 0 ]; then
+    ui_info "$(_t root_done)"$'\n'"$(after_notes "$@")"
+  else
+    _tl root_done; after_notes "$@"
+  fi
+  [ -n "$rb" ] && "$WX_BIN/wx-resume" --ask-reboot
+  return 0
+}
 fail_text() {   # exit code → what happened
   case "$1" in
     126) _t root_failed_closed ;;
@@ -150,6 +187,8 @@ udevadm control --reload-rules"
   cfg=$(boot_config)
   [ -n "$cfg" ] && grep -q 'wiresx: kernel8' "$cfg" && undo+="
 sed -i '/# wiresx: kernel8/,/^\\[all\\]\$/d' $cfg"
+  grep -qs '^===== .* x11' "$LOGS/root-tasks.log" && ! pi_wayland && undo+="
+raspi-config nonint do_wayland W3   # $(_t root_undo_x11)"
   _tl root_undo_intro "$GRP" "$ME" "$ME" "$GRP"
   printf '%s\n' "$undo"
   exit 0
@@ -181,7 +220,7 @@ if ui_have && [ ! -t 0 ]; then
   # Not done (window closed, wrong password, ...): try again, show the commands, or later
   while :; do
     rr=0; run_root "${chosen[@]}" || rr=$?
-    if [ "$rr" = 0 ]; then ui_info "$(_t root_done)"$'\n'"$(after_notes "${chosen[@]}")"; break; fi
+    if [ "$rr" = 0 ]; then after_done "${chosen[@]}"; break; fi
     if ui_yad; then
       rc=0; _yad --image=dialog-warning --width=520 --text="$(_esc "$(fail_text "$rr")")" \
         --button="$(_t root_later):1" --button="$(_t root_myself):2" --button="$(_t root_retry):0" || rc=$?
@@ -202,7 +241,7 @@ else
   read -rp "$(_t root_ask_tty) " a || a=n
   case "${a,,}" in
     y) rr=0; run_root "${ids[@]}" || rr=$?
-       if [ "$rr" = 0 ]; then _tl root_done; after_notes "${ids[@]}"
+       if [ "$rr" = 0 ]; then after_done "${ids[@]}"
        else fail_text "$rr"; echo; _tl root_retry_tty; show_commands "${ids[@]}"; fi ;;
     m) show_commands "${ids[@]}" ;;
     *) _tl root_later_note ;;

@@ -55,6 +55,10 @@ if [ "$ARCH" = aarch64 ] && [ "$(getconf PAGESIZE)" != 4096 ]; then
   fi
 fi
 DISP_NOTE=""
+# Japanese input reaches WIRES-X (Wine) only through XIM, which often does not work on Wayland desktops.
+# Raspberry Pi OS: switched to X11 in the administrator settings. Other systems: the user picks X11 at login.
+WAYLAND_NOTE=""
+if [ "${XDG_SESSION_TYPE:-}" = wayland ] && ! command -v raspi-config >/dev/null; then WAYLAND_NOTE=ins_wayland_note; fi
 if [ -z "${DISPLAY:-}" ]; then
   if [ -n "${WAYLAND_DISPLAY:-}" ]; then DISP_NOTE=ins_no_xwayland; else DISP_NOTE=ins_no_display; fi
 fi
@@ -67,6 +71,7 @@ make_intro() {
   intro+=$'\n\n'"$(_t ins_what "$WINEPREFIX")"
   [ -n "${PAGE_NOTE:-}" ] && intro+=$'\n\n'"$(_t "$PAGE_NOTE")"
   [ -n "$DISP_NOTE" ] && intro+=$'\n\n'"$(_t "$DISP_NOTE")"
+  [ -n "$WAYLAND_NOTE" ] && intro+=$'\n\n'"$(_t "$WAYLAND_NOTE")"
   return 0
 }
 # The screens follow the system language. A button switches to the other language (日本語 / English);
@@ -128,20 +133,36 @@ fi
 [ -x "$DEST/bin/wiresx" ] || stop_with "$(_t ins_copy_failed "$DEST")"
 
 # ---- The WIRES-X folder (Wine prefix): create it, or update its settings
-say "$(_t ins_prefix)"
+#   Not on the 16K page kernel (Raspberry Pi 5 before the switch): Wine cannot run there, and a folder
+#   left half-made makes Wine ask for Wine Mono and leaves the Japanese fonts unset. It is done after
+#   the restart instead (wx-resume).
 mkdir -p "$LOGS"
-if gui; then
-  "$DEST/bin/wx-prefix" init 2>&1 | tee "$LOGS/install_prefix.log" | ui_progress "$(_t ins_prefix)"
+if wx_page_ok; then
+  say "$(_t ins_prefix)"
+  if gui; then
+    "$DEST/bin/wx-prefix" init 2>&1 | tee "$LOGS/install_prefix.log" | ui_progress "$(_t ins_prefix)"
+  else
+    "$DEST/bin/wx-prefix" init 2>&1 | tee "$LOGS/install_prefix.log"
+  fi
+  [ -f "$WINEPREFIX/system.reg" ] || inform "$(_t ins_prefix_failed "$LOGS/install_prefix.log")"
 else
-  "$DEST/bin/wx-prefix" init 2>&1 | tee "$LOGS/install_prefix.log"
+  say "$(_t ins_prefix_after_reboot)"
 fi
-[ -f "$WINEPREFIX/system.reg" ] || inform "$(_t ins_prefix_failed "$LOGS/install_prefix.log")"
 
 # ---- One-time settings that need the administrator password (shown as a list first)
 if "$DEST/bin/wx-root-tasks" --list >/dev/null 2>&1; then :; else
   if [ "$YES" = 1 ]; then "$DEST/bin/wx-root-tasks" --list
   elif gui; then "$DEST/bin/wx-root-tasks" </dev/null
   else "$DEST/bin/wx-root-tasks"; fi
+fi
+
+# ---- A restart is needed (the 4K page kernel, the X11 desktop): the rest continues after it
+if ! wx_page_ok || wx_resume_pending; then
+  if ! wx_resume_pending; then
+    "$DEST/bin/wx-resume" --arm kernel      # the kernel setting was left for later / done by hand
+    inform "$(_t ins_reboot_needed)"
+  fi
+  exit 0
 fi
 
 # ---- Done. Install WIRES-X now?

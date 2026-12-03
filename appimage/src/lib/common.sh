@@ -123,3 +123,11 @@ wx_locale_ok() {   # $1 = ja_JP.UTF-8 など
 wx_running() { pgrep -if 'wires-x\.exe' >/dev/null 2>&1; }
 wx_have_python() { command -v python3 >/dev/null 2>&1; }
 wx_xwin() { python3 "$WX_SHARE/x11/wxwin.py" "$@"; }   # X11 window helper (no xdotool / wmctrl needed)
+
+# ---------------------------------------------------------------- continuing after a restart
+# Some settings (Raspberry Pi 5's 4K page kernel, the X11 desktop for Japanese input) work only after a
+# restart. A login entry runs wx-resume once after it: it reports whether they worked and continues.
+WX_RESUME_ENTRY="$HOME/.config/autostart/wiresx-lab-resume.desktop"
+wx_resume_pending() { [ -f "$WX_RESUME_ENTRY" ]; }
+wx_resume_reasons() { cat "$WX_STATE_DIR/resume" 2>/dev/null || true; }
+wx_page_ok() { [ "$(uname -m)" = x86_64 ] || [ "$(getconf PAGESIZE)" = 4096 ]; }

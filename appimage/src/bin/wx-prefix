@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Manages the WIRES-X folder (Wine prefix ~/.wine-wiresx)
 #   wx-prefix init    … create it (only updates the settings when it already exists)
+#   wx-prefix update  … only bring the folder up to date for this Wine (no Mono / Gecko questions)
 #   wx-prefix ports [--use auto|hri200|pdn|both]
 #                     … redo the COM port assignment and the port list (SetupAPI) entries
 #                       (PDN: COM3 / HRI-200: COM4)
@@ -25,19 +26,37 @@ say() { printf '   %s\n' "$*"; }
 wine_reg() { WINEDEBUG=-all "$W" reg "$@" >/dev/null 2>&1 || [ "$1" = delete ]; }
 win_path() { WINEDEBUG=-all "$W" winepath -w "$1" 2>/dev/null || echo "$1"; }
 
-do_init() {
-  if [ ! -f "$WINEPREFIX/system.reg" ]; then
-    say "$(_t prefix_creating "$WINEPREFIX")"
-    # No Mono/Gecko questions while creating it (wx-prefix mono when needed). No GStreamer (not used by WIRES-X).
+# Wine updates an incomplete or older folder by itself the next time it starts, and then asks to install
+# Wine Mono / Gecko. Do that update here, with those questions turned off.
+#   (Wine compares .update-timestamp in the folder with the date of its wine.inf)
+needs_update() {
+  local inf ts
+  [ -f "$WINEPREFIX/system.reg" ] || return 0
+  inf="${WX_WINE_DIR:-$WX_RUNTIME/wine/current}/share/wine/wine.inf"
+  [ -f "$inf" ] || return 1
+  ts=$(head -c 40 "$WINEPREFIX/.update-timestamp" 2>/dev/null | tr -d '\r' | awk '{print $1}')   # Wine writes "<time>\r\n"
+  [ "$ts" = disable ] && return 1
+  [ "$ts" != "$(stat -c %Y "$inf")" ]
+}
+do_update() {
+  local new=0 rc=0
+  [ -f "$WINEPREFIX/system.reg" ] || new=1
+  if needs_update; then
+    if [ $new = 1 ]; then say "$(_t prefix_creating "$WINEPREFIX")"; else say "$(_t prefix_updating "$WINEPREFIX")"; fi
+    # No Mono/Gecko questions (wx-prefix mono when needed). No GStreamer (not used by WIRES-X).
     # winemenubuilder off: Wine must not add file associations or menu items to your desktop.
-    local rc=0
     ( WINEDLLOVERRIDES="mscoree,mshtml,winegstreamer,winemenubuilder.exe=" WINEDEBUG=-all "$W" wineboot -u; exit $? ) >"$LOGS/wineboot.log" 2>&1 || rc=$?
     echo "wineboot exit_code=$rc" >>"$LOGS/wineboot.log"
     "$WX_BIN/wx-wineserver" -w >>"$LOGS/wineboot.log" 2>&1 || true
-    [ -f "$WINEPREFIX/system.reg" ] || { _tl prefix_create_failed "$rc" "$LOGS/wineboot.log" >&2; exit 1; }
-  else
-    say "$(_t prefix_existing "$WINEPREFIX")"
+    [ -f "$WINEPREFIX/system.reg" ] && ! needs_update || { _tl prefix_create_failed "$rc" "$LOGS/wineboot.log" >&2; exit 1; }
   fi
+  return $new
+}
+
+do_init() {
+  local new=0
+  do_update || new=1
+  [ $new = 1 ] || say "$(_t prefix_existing "$WINEPREFIX")"
   mkdir -p "$STATE"
   wine_reg add 'HKCU\Software\Wine' /v Version /t REG_SZ /d win10 /f
   wine_reg add 'HKCU\Software\Wine\Drivers' /v Audio /t REG_SZ /d pulse /f
@@ -65,7 +84,8 @@ jp = "Noto Sans JP"
 names = ["MS Gothic", "ＭＳ ゴシック", "MS PGothic", "ＭＳ Ｐゴシック", "MS UI Gothic", "MS Mincho", "ＭＳ 明朝",
          "MS PMincho", "ＭＳ Ｐ明朝", "Meiryo", "メイリオ", "Meiryo UI", "Yu Gothic", "游ゴシック", "Yu Gothic UI",
          "Yu Mincho", "游明朝"]
-targets = ["Tahoma", "Segoe UI", "Microsoft Sans Serif", "MS Shell Dlg", "MS Shell Dlg 2", "Arial", "Lucida Sans Unicode"]
+targets = ["Tahoma", "Segoe UI", "Microsoft Sans Serif", "MS Shell Dlg", "MS Shell Dlg 2", "MS Sans Serif", "Arial",
+           "Lucida Sans Unicode", "Lucida Console", "Courier New", "Times New Roman", "Verdana", "Consolas"]
 link = ["NotoSansJP-Regular.otf,Noto Sans JP"]
 esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
 msz = ",".join(f"{b:02x}" for b in ("\0".join(link) + "\0\0").encode("utf-16-le"))
@@ -224,6 +244,7 @@ do_reset() {
 
 case "${1:-}" in
   init) do_init ;;
+  update) do_update || true ;;
   ports)
     case "${2:-}" in
       --status) u=$(current_use); echo "${u:-both}"; exit 0 ;;

@@ -28,6 +28,7 @@ fi
 "$WX_BIN/wiresx" --stop >/dev/null 2>&1 || true
 pkill -f "$WX_BIN/wx-autostart run" 2>/dev/null || true
 rm -f "$HOME/.config/autostart/wiresx-lab-autostart.desktop" "$HOME/.config/autostart/wiresx-lab-finish.desktop"
+rm -f "$WX_RESUME_ENTRY" "$WX_STATE_DIR/resume"
 undo=$("$WX_BIN/wx-root-tasks" --undo 2>/dev/null || true)
 "$WX_ROOT/lib/menu.sh" remove
 tmp=$(mktemp)

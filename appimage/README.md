@@ -24,9 +24,9 @@ Raspberry Pi をまっさらな状態から作る「Raspberry Pi キット」と
 |---|---|
 | PC | x86_64(一般的な PC)/ aarch64(Raspberry Pi 4・5 など 64 ビットの ARM) |
 | ディストリビューション | Debian 12 以降・Ubuntu 23.04 以降・Fedora・openSUSE・Arch など(glibc 2.36 以降が目安) |
-| デスクトップ | X11、または XWayland のある Wayland(GNOME・KDE・Xfce・Cinnamon・MATE・LXQt・Raspberry Pi OS など) |
+| デスクトップ | X11、または XWayland のある Wayland(GNOME・KDE・Xfce・Cinnamon・MATE・LXQt・Raspberry Pi OS など)。WIRES-X で日本語を入力するときは X11 をおすすめします(Wayland では日本語入力が WIRES-X に届かないことがあります。Raspberry Pi OS は導入の途中で X11 に切り替えられます) |
 | 必要なもの | python3(多くのデスクトップには最初から入っています)、GTK3(画面の部品 yad が使います。無ければ zenity でも動きます) |
-| ARM の場合 | 4K ページのカーネルが必要です(Raspberry Pi 5 の標準カーネルは 16K なので、導入の途中で切り替えます) |
+| ARM の場合 | 4K ページのカーネルが必要です(Raspberry Pi 5 の標準カーネルは 16K なので、導入の途中で切り替えます。再起動してログインすると、続きを自動で行います) |
 | 無線機 | HRI-200、または PDN 用の USB シリアルケーブル(Prolific 製の SCU-20 / SCU-56 など) |
 
 Raspberry Pi キットが入っている PC(`/opt/wiresx-lab` がある PC)には入れられません。
@@ -58,6 +58,7 @@ AppImage が開かないとき(FUSE が使えないとき)は、`./WIRES-X-Setup
 | udev ルール | `/etc/udev/rules.d/70-wiresx-kit.rules` を作ります。無線機のケーブルと HRI-200 を ModemManager から外し、HRI-200 の HID を読めるようにします |
 | 言語 | WIRES-X に必要な言語(日本版は `ja_JP.UTF-8`、海外版は `en_US.UTF-8`)が無ければ追加します |
 | カーネル(Raspberry Pi 5 のみ) | 4K ページのカーネルを使うように `config.txt` に追記します。再起動すると有効になります |
+| デスクトップの方式(Raspberry Pi OS のみ) | Wayland 方式のとき、X11 方式に切り替えます(`raspi-config nonint do_wayland W1`)。再起動すると有効になり、ログイン時に日本語入力(fcitx5)のキーボードの配列を OS の設定に合わせます |
 
 あとから行うときは、メニューの「WIRES-X 環境チェック」→ 6、または端末で `wx-root-tasks` を実行します。
 

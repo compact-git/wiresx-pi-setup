@@ -160,6 +160,20 @@ META="${LOG%.log}.meta"
   echo "wine_lang=$(wx_wine_lang)"; echo "session=${XDG_SESSION_TYPE:-?}/${XDG_CURRENT_DESKTOP:-?}"; echo "xmodifiers=${XMODIFIERS:-}"
 } >"$META"
 
+# Japanese input reaches Wine only through XIM. An input method that runs without an XIM server
+# (on Wayland desktops, or when it started before the screen was ready) means Japanese cannot be typed.
+# Only tell the user; the input method is never restarted here (that would freeze programs using it).
+INPUT=$("$WX_BIN/wx-input" status 2>/dev/null | tr '\n' ' ')
+echo "input=$INPUT" >>"$META"
+case " $INPUT " in
+  *" im=none "*) ;;
+  *" xim=none "*)
+    if [[ " $INPUT " == *" session=wayland "* ]]; then XIM_MSG=$(_t run_xim_wayland); else XIM_MSG=$(_t run_xim_missing); fi
+    printf '%s %s\n' "$(date '+%F %T')" "$XIM_MSG" >>"$LOGS/kit.log"
+    [ "$UNATTENDED" != 1 ] && ui_have && { ui_warn "$XIM_MSG" </dev/null >/dev/null 2>&1 & }
+    ;;
+esac
+
 # Settings (WIRES-X Settings)
 STARTUP_MIN=5; INHIBIT_SLEEP=on
 # shellcheck disable=SC1090

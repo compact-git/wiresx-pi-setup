@@ -24,9 +24,9 @@ Unlike the "Raspberry Pi kit", which builds a Raspberry Pi from scratch, it inst
 |---|---|
 | PC | x86_64 (most PCs) / aarch64 (64-bit ARM such as Raspberry Pi 4 / 5) |
 | Distribution | Debian 12 or later, Ubuntu 23.04 or later, Fedora, openSUSE, Arch ... (roughly glibc 2.36 or later) |
-| Desktop | X11, or Wayland with XWayland (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, Raspberry Pi OS ...) |
+| Desktop | X11, or Wayland with XWayland (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, Raspberry Pi OS ...). To type Japanese in WIRES-X, X11 is recommended (on Wayland, Japanese input may not reach WIRES-X; Raspberry Pi OS can be switched to X11 during installation) |
 | Needed | python3 (most desktops have it), GTK3 (used by the bundled dialog tool yad; zenity also works) |
-| ARM | A 4K page kernel (the Raspberry Pi 5's default kernel uses 16K pages; it is switched during installation) |
+| ARM | A 4K page kernel (the Raspberry Pi 5's default kernel uses 16K pages; it is switched during installation, and the rest continues automatically when you log in after the restart) |
 | Radio | HRI-200, or a USB serial cable for PDN (Prolific SCU-20 / SCU-56 ...) |
 
 It cannot be installed on a PC with the Raspberry Pi kit (`/opt/wiresx-lab`).
@@ -58,6 +58,7 @@ Each is done only once. "Run" asks for the password (pkexec). "I'll do it myself
 | udev rule | Creates `/etc/udev/rules.d/70-wiresx-kit.rules`: keeps ModemManager away from the radio cable and the HRI-200, and lets you read the HRI-200's HID |
 | Language | Adds the language WIRES-X needs if missing (`ja_JP.UTF-8` for the Japanese version, `en_US.UTF-8` for the international version) |
 | Kernel (Raspberry Pi 5 only) | Adds the 4K page kernel to `config.txt`. Takes effect after a restart |
+| Desktop (Raspberry Pi OS only) | On a Wayland desktop, switches it to X11 (`raspi-config nonint do_wayland W1`). Takes effect after a restart; at login the keyboard layout of the input method (fcitx5) is set to the system setting |
 
 To do it later: "WIRES-X Environment Check" → 6 in the menu, or `wx-root-tasks` in a terminal.
 

@@ -9,6 +9,9 @@
       (_NET_WORKAREA, without the panels), maximize it. With --watch, keep checking for that many
       seconds and maximize it again when WIRES-X restores its own size (it does so when the ID
       activation screen opens). Prints "fit_window: ..." lines for the run record (*.meta).
+  wxwin.py xim
+      Print the input methods that accept Japanese input from X programs such as Wine
+      (XIM_SERVERS on the root window, e.g. "fcitx"). Exit 1 when there is none.
 
 Only libX11 is used, through ctypes. Exit 2 when the screen cannot be opened.
 """
@@ -59,6 +62,8 @@ class X:
                                          ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
                                          ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p)]
         x.XFree.argtypes = [ctypes.c_void_p]
+        x.XGetAtomName.restype = ctypes.c_void_p
+        x.XGetAtomName.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         x.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XWindowAttributes)]
         x.XTranslateCoordinates.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
                                             ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
@@ -196,6 +201,23 @@ def cmd_fit(x, win, watch):
     return 0
 
 
+def cmd_xim(x):
+    """XIM servers announce themselves as atoms "@server=<name>" in XIM_SERVERS on the root window"""
+    if not x.x.XInternAtom(x.dpy, b"XIM_SERVERS", 1):     # only_if_exists: nobody ever registered one
+        return 1
+    _, f, atoms = x.prop(x.root, "XIM_SERVERS", XA_ATOM)
+    names = []
+    for a in atoms if f == 32 else []:
+        p = x.x.XGetAtomName(x.dpy, a)
+        if p:
+            names.append(ctypes.string_at(p).decode("utf-8", "replace").replace("@server=", ""))
+            x.x.XFree(p)
+    if not names:
+        return 1
+    print(" ".join(names))
+    return 0
+
+
 def main(argv):
     if len(argv) < 2:
         print(__doc__.strip(), file=sys.stderr)
@@ -210,6 +232,8 @@ def main(argv):
             return 1
         print(f"0x{r[0]:x} {r[1]} {r[2]}")
         return 0
+    if argv[1] == "xim":
+        return cmd_xim(x)
     if argv[1] == "fit" and len(argv) >= 3:
         watch = 0
         if "--watch" in argv:
