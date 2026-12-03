@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Uninstall WIRES-X Linux Kit
+Name[ja]=WIRES-X Linux キットのアンインストール
+Comment=Removes the kit (Wine, menu items). WIRES-X's folder and settings are kept
+Comment[ja]=キット(Wine・メニュー)を削除します。WIRES-X のフォルダと設定は残します
+Exec=@BIN@/wx-uninstall
+Icon=edit-delete
+Terminal=false
+Categories=X-WIRES-X;HamRadio;System;

@@ -1,0 +1,1157 @@
+#!/usr/bin/env python3
+"""WIRES-X Environment Check (WIRES-X Linux Kit, AppImage edition)
+
+  wx-check env [--brief] [--quick] [--fix]  check the setup (what is missing and what to do)
+  wx-check log [file] [--brief]             analyze a WIRES-X log for the cause of a crash (default: the latest)
+  wx-check test                             interactive test (start - room connection - TX/RX), finds the cause
+  wx-check report                           a report to paste when asking for help
+  wx-check netdebug                         network check (when WIRES-X stays OFFLINE)
+  wx-check menu                             choose one of the above
+"""
+import hashlib
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+WX_ROOT = Path(__file__).resolve().parent.parent
+WX_BIN = WX_ROOT / "bin"
+WX_SHARE = WX_ROOT / "share"
+WINE_DIR = WX_ROOT / "runtime" / "wine" / "current"
+HOME = Path.home()
+LAB = HOME / "wiresx-lab"
+LOGS = LAB / "logs"
+RESULTS = LAB / "results"
+REPORTS = LAB / "reports"
+CONF_DIR = HOME / ".config" / "wiresx-lab"
+PREFIX = HOME / ".wine-wiresx"          # always the kit's folder (a WINEPREFIX in your shell is ignored)
+REPO = "compact-git/wiresx-pi-setup"
+COM_PORT, COM_HRI = "COM3", "COM4"
+FIX_FILES = ["wininet.dll", "msgsm32.acm", "comctl32.dll", "user32.dll"]
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+VERSION = read_text(WX_SHARE / "VERSION").strip() or "?"
+
+
+# ---------------------------------------------------------------- messages (share/i18n/*.msg, shared with the shell scripts)
+def ui_lang():
+    v = os.environ.get("WX_UI_LANG", "")
+    if v in ("ja", "en"):
+        return v
+    m = re.search(r'^WX_UI_LANG="?([a-z]*)"?$', read_text(CONF_DIR / "ui.conf"), re.M)
+    if m and m.group(1) in ("ja", "en"):
+        return m.group(1)
+    for k in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        if os.environ.get(k):
+            return "ja" if os.environ[k].startswith("ja") else "en"
+    return "en"
+
+
+LANG = ui_lang()
+os.environ["WX_UI_LANG"] = LANG
+MSG = {}
+for _f in ("en", LANG):
+    for _line in read_text(WX_SHARE / "i18n" / f"{_f}.msg").splitlines():
+        if _line and not _line.startswith("#") and "=" in _line:
+            _k, _v = _line.split("=", 1)
+            MSG[_k] = _v
+
+
+def T(key, *args):
+    s = MSG.get(key, key).replace("\\n", "\n")
+    try:
+        return s % args
+    except (TypeError, ValueError):
+        return s
+
+
+COLOR = sys.stdout.isatty()
+
+
+def col(s, c):
+    return f"\033[{c}m{s}\033[0m" if COLOR else s
+
+
+ICON = {"OK": col("[OK]", 32), "WARN": col(T("chk_mark_warn"), 33), "FAIL": col("[NG]", 31), "INFO": col("[--]", 2),
+        "SKIP": col("[ - ]", 2)}
+
+
+def run(cmd, timeout=20, env=None):
+    """Run a command, return (exit code, output). (127, '') when not found"""
+    try:
+        p = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True,
+                           timeout=timeout, env=env, errors="replace")
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except FileNotFoundError:
+        return 127, ""
+    except subprocess.TimeoutExpired:
+        return 124, T("chk_timeout")
+
+
+def kit(name):
+    return str(WX_BIN / name)
+
+
+class Checker:
+    def __init__(self):
+        self.items = []
+
+    def add(self, status, group, title, detail="", fix="", action=None, action_label=""):
+        self.items.append({"status": status, "group": group, "title": title, "detail": detail, "fix": fix,
+                           "action": action, "action_label": action_label})
+
+    def count(self, status):
+        return sum(1 for i in self.items if i["status"] == status)
+
+
+def wine_reg_section(regfile, section):
+    """Values of [section] in a Wine .reg file (section name compared without case)"""
+    want = "[" + section.lower().replace("\\", "\\\\") + "]"
+    out, inside = {}, False
+    for line in read_text(regfile).splitlines():
+        if line.startswith("["):
+            inside = line.split("]")[0].lower() + "]" == want
+            continue
+        if inside:
+            m = re.match(r'"((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)"', line)
+            if m:
+                out[m.group(1).replace("\\\\", "\\")] = m.group(2).replace("\\\\", "\\")
+            elif line.startswith("@="):
+                out["@"] = line[2:].strip('"')
+    return out
+
+
+def wine_reg_find_sections(regfile, pattern):
+    return [m.group(1) for m in re.finditer(r"^\[([^\]]+)\]", read_text(regfile), re.M) if re.search(pattern, m.group(1), re.I)]
+
+
+def autostart_choice():
+    """YmLanAutoStart under ...\\YAESUMUSEN\\WIRESXA (any subkey, any case): 1 / 0 / None"""
+    sec = False
+    val = None
+    for line in read_text(PREFIX / "user.reg").splitlines():
+        if line.startswith("["):
+            sec = re.match(r"^\[software\\\\yaesumusen\\\\wiresxa(\\\\[^\]]*)?\]", line, re.I) is not None
+        elif sec:
+            m = re.match(r'^"ymlanautostart"=dword:([0-9a-f]+)', line, re.I)
+            if m:
+                val = int(m.group(1), 16)
+    return val
+
+
+def tty_vid(path):
+    name = Path(os.path.realpath(path)).name
+    p = Path(f"/sys/class/tty/{name}/device")
+    try:
+        p = p.resolve()
+    except OSError:
+        return ""
+    for _ in range(6):
+        if (p / "idVendor").exists():
+            return read_text(p / "idVendor").strip().lower()
+        if p == p.parent:
+            break
+        p = p.parent
+    return ""
+
+
+def usb_info_for_tty(tty):
+    name = Path(os.path.realpath(tty)).name
+    dev = Path(f"/sys/class/tty/{name}/device")
+    info = {"vid": "", "pid": "", "driver": "", "product": ""}
+    try:
+        info["driver"] = os.path.basename(os.readlink(dev / "driver"))
+    except OSError:
+        pass
+    try:
+        p = dev.resolve()
+    except OSError:
+        return info
+    for _ in range(6):
+        if (p / "idVendor").exists():
+            info["vid"] = read_text(p / "idVendor").strip().upper()
+            info["pid"] = read_text(p / "idProduct").strip().upper()
+            info["product"] = read_text(p / "product").strip()
+            break
+        p = p.parent
+    return info
+
+
+def find_port(kind):
+    """The same order as wx_find_port in lib/common.sh: fixed name → /dev/serial/by-id → ttyUSB/ttyACM"""
+    fixed, vid = ("/dev/wiresx", "067b") if kind == "pdn" else ("/dev/wiresx-hri", "26aa")
+    if os.path.exists(fixed):
+        return fixed
+    first = ""
+    cands = sorted(Path("/dev/serial/by-id").glob("*")) if Path("/dev/serial/by-id").exists() else []
+    cands += sorted(Path("/dev").glob("ttyUSB*")) + sorted(Path("/dev").glob("ttyACM*"))
+    for c in cands:
+        v = tty_vid(c)
+        if v == vid:
+            return str(c)
+        if kind == "pdn" and not first and v and v != "26aa":
+            first = str(c)
+    return first
+
+
+def usb_has_vendor(vid):
+    return any(read_text(d / "idVendor").strip().lower() == vid for d in Path("/sys/bus/usb/devices").glob("*"))
+
+
+def prolific_devices():
+    return [(read_text(d / "idProduct").strip().upper(), read_text(d / "product").strip())
+            for d in Path("/sys/bus/usb/devices").glob("*") if read_text(d / "idVendor").strip().lower() == "067b"]
+
+
+def port_users(target):
+    """Programs that have the device open (fuser when available, otherwise our own processes in /proc)"""
+    target = os.path.realpath(target)
+    if shutil.which("fuser"):
+        rc, out = run(["fuser", target], 5)
+        pids = re.findall(r"\b(\d+)\b", out.split(":", 1)[-1]) if out else []
+        if pids:
+            return sorted({f"{read_text(f'/proc/{p}/comm').strip() or '?'}(pid {p})" for p in pids})
+    users = []
+    for fd in Path("/proc").glob("[0-9]*/fd/*"):
+        try:
+            if os.path.realpath(os.readlink(fd)) == target:
+                pid = fd.parts[2]
+                users.append(f"{read_text(f'/proc/{pid}/comm').strip()}(pid {pid})")
+        except OSError:
+            continue
+    return sorted(set(users))
+
+
+def serial_group():
+    import grp
+    for t in ("/dev/ttyUSB0", "/dev/ttyACM0", "/dev/ttyS0"):
+        try:
+            g = grp.getgrgid(os.stat(t).st_gid).gr_name
+            if g != "root":
+                return g
+        except (OSError, KeyError):
+            continue
+    for g in ("dialout", "uucp"):
+        try:
+            grp.getgrnam(g)
+            return g
+        except KeyError:
+            continue
+    return "dialout"
+
+
+def wine_lang():
+    m = re.search(r'^WX_WINE_LANG="?([^"\n]*)"?$', read_text(CONF_DIR / "wine.conf"), re.M)
+    if m and m.group(1):
+        return m.group(1)
+    return "ja_JP.UTF-8" if LANG == "ja" else "en_US.UTF-8"
+
+
+def locale_ok(name):
+    rc, out = run(["locale", "-a"], 5)
+    want = name.split(".")[0].lower()
+    return any(re.match(rf"^{re.escape(want)}\.utf-?8$", l.lower()) for l in out.splitlines())
+
+
+def find_wiresx_exe():
+    p = LAB / "wiresx.path"
+    if p.exists() and Path(read_text(p).strip()).is_file():
+        return read_text(p).strip()
+    base = PREFIX / "drive_c"
+    if base.exists():
+        for f in base.rglob("*"):
+            n = f.name.lower()
+            if n == "wires-x.exe" and "appdata" not in str(f).lower() and "installer" not in str(f).lower():
+                return str(f)
+    return ""
+
+
+def ver_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+
+
+def latest_release():
+    """Newest appimage-v* release on GitHub (tag, url) or None. Short timeout; no error when offline."""
+    try:
+        req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases?per_page=30",
+                                     headers={"Accept": "application/vnd.github+json", "User-Agent": "wx-check"})
+        with urllib.request.urlopen(req, timeout=6) as r:
+            rel = json.load(r)
+    except Exception:
+        return None
+    best = None
+    for x in rel:
+        t = x.get("tag_name", "")
+        if t.startswith("appimage-v") and not x.get("draft") and not x.get("prerelease"):
+            if best is None or ver_tuple(t) > ver_tuple(best[0]):
+                best = (t, x.get("html_url", ""))
+    return best
+
+
+# ====================================================================== environment check
+def check_env(quick=False):
+    c = Checker()
+    G = lambda k: T("chk_g_" + k)
+    # --- system
+    arch = os.uname().machine
+    c.add("OK" if arch in ("x86_64", "aarch64") else "FAIL", G("system"), T("chk_arch", arch),
+          fix="" if arch in ("x86_64", "aarch64") else T("chk_arch_fix"))
+    ps = os.sysconf("SC_PAGE_SIZE")
+    if arch == "aarch64":
+        model = read_text("/proc/device-tree/model").strip("\0\n ")
+        c.add("OK" if ps == 4096 else "FAIL", G("system"), T("chk_pagesize", ps),
+              fix="" if ps == 4096 else (T("chk_pagesize_fix_pi5") if "Raspberry Pi 5" in model else T("chk_pagesize_fix")))
+    model = read_text("/proc/device-tree/model").strip("\0\n ") or read_text("/sys/class/dmi/id/product_name").strip() or "?"
+    osname = re.search(r'PRETTY_NAME="([^"]+)"', read_text("/etc/os-release"))
+    mem = int(re.search(r"MemTotal:\s+(\d+)", read_text("/proc/meminfo")).group(1)) // 1024
+    c.add("INFO", G("system"), T("chk_sysinfo", model, osname.group(1) if osname else "?", mem, os.uname().release))
+    if Path("/opt/wiresx-lab").exists():
+        c.add("WARN", G("system"), T("chk_pikit_present"), fix=T("chk_pikit_present_fix"))
+    # --- kit
+    c.add("INFO", G("kit"), T("chk_kit_version", VERSION, WX_ROOT))
+    yad = shutil.which("yad") or (str(WX_ROOT / "runtime/tools/yad") if (WX_ROOT / "runtime/tools/yad").exists() else "")
+    yad_ok = bool(yad) and re.match(r"^\d", run([yad, "--version"], 10)[1] or "") is not None
+    zen = shutil.which("zenity")
+    if yad_ok:
+        c.add("OK", G("kit"), T("chk_dialogs_yad", yad))
+    elif zen:
+        c.add("OK", G("kit"), T("chk_dialogs_zenity"))
+    else:
+        c.add("WARN", G("kit"), T("chk_dialogs_none"), fix=T("chk_dialogs_none_fix"))
+    if not quick:
+        lr = latest_release()
+        if lr and ver_tuple(lr[0]) > ver_tuple(VERSION):
+            c.add("WARN", G("kit"), T("chk_update", lr[0].replace("appimage-", "")), fix=lr[1])
+    rc, out = run([kit("wx-root-tasks"), "--list"], 20)
+    if rc == 1:
+        c.add("WARN", G("kit"), T("chk_root_tasks"), detail=out.replace("\n", " / "), fix=T("chk_root_tasks_fix"))
+    # --- emulation / Wine
+    if arch == "aarch64":
+        box = WX_ROOT / "runtime/box64/box64"
+        if box.exists():
+            rc, out = run([str(box), "--version"], 10)
+            c.add("OK" if rc == 0 else "FAIL", G("emu"), "box64: " + (out.splitlines()[-1] if out else "?"))
+        else:
+            c.add("FAIL", G("emu"), T("chk_box64_missing"), fix=T("chk_reinstall_fix"))
+    if (WINE_DIR / "bin/wine").exists():
+        ver = os.path.basename(os.path.realpath(WINE_DIR))
+        if quick:
+            c.add("OK", G("emu"), T("chk_wine_skip", ver))
+        else:
+            rc, out = run([kit("wx-wine"), "--version"], 180, env={**os.environ, "WINEDEBUG": "-all"})
+            c.add("OK" if rc == 0 and "wine" in out.lower() else "FAIL", G("emu"),
+                  T("chk_wine_ver", ver, out.splitlines()[-1] if out else T("chk_no_answer")),
+                  fix="" if rc == 0 else T("chk_wine_fix"))
+    else:
+        c.add("FAIL", G("emu"), T("chk_wine_missing"), fix=T("chk_reinstall_fix"))
+    check_wine_fixes(c)
+    wb = PREFIX / ".wiresx-wine-build"
+    if wb.exists():
+        c.add("INFO", G("emu"), T("chk_wine_build", read_text(wb).strip()))
+    # --- devices
+    pdn, hdev = find_port("pdn"), find_port("hri200")
+    hri = usb_has_vendor("26aa")
+    devs = prolific_devices()
+    grp_name = serial_group()
+    if hri:
+        check_hri(c, hdev)
+    if devs:
+        c.add("OK", G("serial"), T("chk_prolific", ", ".join(f"PID {p} {n}" for p, n in devs)))
+    elif hri:
+        c.add("INFO", G("serial"), T("chk_prolific_none_hri"))
+    elif not pdn:
+        c.add("FAIL", G("serial"), T("chk_no_device"), fix=T("chk_no_device_fix"))
+    if pdn:
+        target = os.path.realpath(pdn)
+        u = usb_info_for_tty(target)
+        c.add("OK", G("serial"), T("chk_pdn_port", pdn, target, u["driver"] or "?", u["vid"], u["pid"]))
+        if u["driver"] and u["driver"] != "pl2303":
+            c.add("WARN", G("serial"), T("chk_not_pl2303", u["driver"]))
+        ok = os.access(target, os.R_OK | os.W_OK)
+        c.add("OK" if ok else "FAIL", G("serial"), T("chk_port_rw") if ok else T("chk_port_no_rw"),
+              fix="" if ok else T("chk_group_fix", grp_name))
+        busy = port_users(target)
+        c.add("WARN" if busy else "OK", G("serial"), T("chk_port_busy", ", ".join(busy)) if busy else T("chk_port_free"),
+              fix=T("chk_port_busy_fix") if busy else "")
+    import grp
+    import pwd
+    user = pwd.getpwuid(os.getuid()).pw_name
+    try:
+        g = grp.getgrnam(grp_name)
+        in_session = g.gr_gid in os.getgroups()
+        member = user in g.gr_mem
+    except KeyError:
+        in_session = member = False
+    if in_session:
+        c.add("OK", G("serial"), T("chk_group_ok", grp_name))
+    elif member:
+        c.add("FAIL", G("serial"), T("chk_group_relogin", grp_name), fix=T("chk_relogin"))
+    else:
+        c.add("FAIL", G("serial"), T("chk_group_missing", grp_name), fix=T("chk_root_tasks_fix"))
+    rule = Path("/etc/udev/rules.d/70-wiresx-kit.rules").exists()
+    rc, out = run(["systemctl", "is-active", "ModemManager"], 5)
+    if out.strip() == "active":
+        c.add("INFO" if rule else "WARN", G("serial"), T("chk_mm_rule") if rule else T("chk_mm_active"),
+              fix="" if rule else T("chk_mm_fix"))
+    for svc in ("brltty", "brltty-udev"):
+        rc, out = run(["systemctl", "is-active", svc], 5)
+        if out.strip() == "active":
+            c.add("WARN", G("serial"), T("chk_brltty"), fix=T("chk_brltty_fix"))
+            break
+    # --- Wine settings
+    sysreg, usrreg = PREFIX / "system.reg", PREFIX / "user.reg"
+    if sysreg.exists():
+        c.add("OK", G("wine"), T("chk_prefix", PREFIX))
+        ports = {k.upper(): v for k, v in wine_reg_section(sysreg, r"Software\Wine\Ports").items()}
+        penv = dict(l.split("=", 1) for l in read_text(PREFIX / ".wx-lab/ports.env").splitlines() if "=" in l)
+        use = penv.get("USE", "both")
+        for com, kind, dev in ((COM_PORT, "pdn", pdn), (COM_HRI, "hri200", hdev)):
+            if (use == "pdn" and kind == "hri200") or (use == "hri200" and kind == "pdn"):
+                continue
+            reg = ports.get(com.upper(), "")
+            dd = PREFIX / "dosdevices" / com.lower()
+            link = os.readlink(dd) if dd.is_symlink() else ""
+            if reg and link == reg and (not dev or os.path.realpath(reg) == os.path.realpath(dev)):
+                c.add("OK", G("wine"), f"{com} → {reg}")
+            else:
+                c.add("WARN" if dev else "INFO", G("wine"), T("chk_com_mismatch", com, reg or "-", link or "-", dev or "-"),
+                      fix=T("chk_ports_fix"))
+        # COM numbers Wine adds by itself for the same device (cannot be removed without changing Wine)
+        mine = {}
+        for com in (COM_PORT, COM_HRI):
+            dd = PREFIX / "dosdevices" / com.lower()
+            if dd.is_symlink():
+                mine[os.path.realpath(dd)] = com
+        for dd in sorted((PREFIX / "dosdevices").glob("com*")):
+            n = dd.name.upper()
+            if n in (COM_PORT, COM_HRI) or not dd.is_symlink():
+                continue
+            real = os.path.realpath(dd)
+            if real in mine:
+                c.add("INFO", G("wine"), T("chk_com_dup", n, mine[real], mine[real]))
+        secs = [s for s in wine_reg_find_sections(sysreg, r"Enum\\\\USB\\\\VID_067B") if not s.lower().endswith("device parameters")]
+        if secs:
+            fname = wine_reg_section(sysreg, secs[0].replace("\\\\", "\\")).get("FriendlyName", "")
+            c.add("OK" if fname.endswith(f"({COM_PORT})") else "WARN", G("wine"), T("chk_setupapi", fname or "-"),
+                  fix="" if fname.endswith(f"({COM_PORT})") else T("chk_ports_fix"))
+        elif use != "hri200":
+            c.add("FAIL", G("wine"), T("chk_setupapi_missing"), fix=T("chk_ports_fix"))
+        hsecs = [s for s in wine_reg_find_sections(sysreg, r"Enum\\\\USB\\\\VID_26AA&PID_0002") if not s.lower().endswith("device parameters")]
+        if hsecs:
+            c.add("OK", G("wine"), T("chk_hri_entry", wine_reg_section(sysreg, hsecs[0].replace("\\\\", "\\")).get("FriendlyName", "-")))
+        elif use != "pdn":
+            c.add("FAIL" if hri else "INFO", G("wine"), T("chk_hri_entry_missing"), fix=T("chk_ports_fix"))
+        drv = wine_reg_section(usrreg, r"Software\Wine\Drivers").get("Audio", "")
+        c.add("OK" if drv in ("pulse", "") else "INFO", G("wine"), T("chk_audio_driver", drv or T("chk_auto")))
+        inp = wine_reg_section(usrreg, r"Software\Wine\X11 Driver").get("InputStyle", "")
+        c.add("OK" if inp.lower() == "root" else "WARN", G("wine"), T("chk_inputstyle", inp or "-"),
+              fix="" if inp.lower() == "root" else T("chk_prefix_init_fix"))
+    else:
+        c.add("FAIL", G("wine"), T("chk_prefix_missing", PREFIX), fix=T("chk_prefix_init_fix"))
+    # --- audio (the HRI-200 is chosen by name in WIRES-X; PDN digital uses no audio device)
+    if shutil.which("pactl"):
+        rc, _ = run(["pactl", "info"], 5)
+        if rc == 0:
+            _, ds = run(["pactl", "get-default-sink"], 5)
+            _, dr = run(["pactl", "get-default-source"], 5)
+            c.add("INFO", G("audio"), T("chk_audio_defaults", ds or "?", dr or "?"))
+            if "HRI-200" in ds or "wiresx_" in ds:
+                _, sinks = run(["pactl", "list", "short", "sinks"], 5)
+                other = [l.split()[1] for l in sinks.splitlines() if len(l.split()) > 1
+                         and "HRI-200" not in l.split()[1] and "wiresx_" not in l.split()[1]]
+                c.add("WARN", G("audio"), T("chk_audio_default_radio"),
+                      fix=T("chk_audio_default_radio_fix", other[0] if other else "<sink>"),
+                      action=(["pactl", "set-default-sink", other[0]] if other else None),
+                      action_label=T("chk_audio_set_default", other[0]) if other else "")
+        else:
+            c.add("INFO", G("audio"), T("chk_audio_no_server"))
+    # --- device entries (an HRI-200 entry left behind stops WIRES-X with SIO ERROR when it runs with PDN)
+    use = "both"
+    for line in read_text(PREFIX / ".wx-lab/ports.env").splitlines():
+        if line.startswith("USE="):
+            use = line[4:].strip() or "both"
+    label = {"hri200": T("set_reg_hri"), "pdn": T("set_reg_pdn")}.get(use, T("set_reg_both"))
+    c.add("INFO", G("devreg"), T("chk_devreg_now", label))
+    if pdn and not hri and use != "pdn":
+        c.add("WARN", G("devreg"), T("chk_devreg_pdn_only"), fix=T("chk_devreg_pdn_fix"),
+              action=[kit("wx-prefix"), "ports", "--use", "pdn"], action_label=T("set_btn_pdn"))
+    if hri and use == "pdn":
+        c.add("FAIL", G("devreg"), T("chk_devreg_hri_missing"), fix=T("chk_devreg_hri_fix"),
+              action=[kit("wx-prefix"), "ports", "--use", "hri200"], action_label=T("set_btn_hri"))
+    # --- WIRES-X
+    exe = find_wiresx_exe()
+    c.add("OK" if exe else "WARN", "WIRES-X", T("chk_wiresx_exe", exe) if exe else T("chk_wiresx_none"),
+          fix="" if exe else T("chk_wiresx_none_fix"))
+    wl = wine_lang()
+    lok = locale_ok(wl)
+    c.add("OK" if lok else "FAIL", "WIRES-X", T("chk_wine_lang", wl, T("chk_yes") if lok else T("chk_no")),
+          fix="" if lok else T("chk_root_tasks_fix"))
+    ch = autostart_choice()
+    if ch is not None:
+        c.add("INFO", "WIRES-X", T("chk_installer_autostart", T("chk_chosen") if ch == 1 else T("chk_not_chosen")))
+    if exe:
+        c.add("INFO", "WIRES-X", T("chk_qsl_note"))
+    # --- desktop
+    st = os.environ.get("XDG_SESSION_TYPE", "?")
+    de = os.environ.get("XDG_CURRENT_DESKTOP", "?")
+    disp = os.environ.get("DISPLAY", "")
+    if os.environ.get("WAYLAND_DISPLAY") and not disp:
+        c.add("FAIL", G("desktop"), T("chk_no_xwayland", st, de), fix=T("chk_no_xwayland_fix"))
+    else:
+        c.add("OK" if st == "x11" or disp else "INFO", G("desktop"), T("chk_session", st, de, disp or "-"),
+              detail=T("chk_wayland_note") if st == "wayland" else "")
+    # Japanese input reaches Wine only through XIM (wx-input status)
+    inp = {}
+    for line in run([kit("wx-input"), "status"], 20)[1].splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            inp[k] = v
+    im = inp.get("im", "none")
+    xm = os.environ.get("XMODIFIERS", "")
+    if im != "none":
+        key = "ibus" if im == "ibus" else "fcitx"
+        c.add("OK", G("desktop"), T("chk_im", im, xm or T("chk_im_filled", key)))
+        xim = inp.get("xim", "none")
+        if xim == "none":
+            c.add("WARN", G("desktop"), T("chk_xim_none", im),
+                  fix=T("chk_xim_fix_wayland") if inp.get("session") == "wayland" else T("chk_xim_fix", im))
+        else:
+            c.add("OK", G("desktop"), T("chk_xim", xim))
+        sk, fl = inp.get("syskb", ""), inp.get("fcitx", "")
+        if im == "fcitx5" and sk and fl in ("us", "") and fl != sk and inp.get("session") == "x11":
+            c.add("WARN", G("desktop"), T("chk_layout", fl or "us", sk), fix=T("chk_layout_fix"),
+                  action=[kit("wx-input"), "fix-layout"], action_label=T("chk_layout_btn"))
+    elif wl.startswith("ja"):
+        c.add("INFO", G("desktop"), T("chk_im_none"))
+    # --- autostart / watchdog
+    ac = {}
+    for line in read_text(CONF_DIR / "autostart.conf").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            ac[k.strip()] = v.strip().strip('"')
+    auto, wd = ac.get("AUTOSTART", "off"), ac.get("WATCHDOG", "off")
+    wlog = LOGS / "watchdog.log"
+    n = sum(1 for l in read_text(wlog).splitlines() if " RESTARTED " in l)
+    c.add("INFO", G("auto"), T("chk_autostart", T("as_on") if auto == "on" else T("as_off"),
+                               T("as_on") if wd == "on" else T("as_off"), n))
+    hangs = [l for l in read_text(wlog).splitlines() if " HANG " in l]
+    if hangs:
+        c.add("WARN", G("auto"), T("chk_hangs", len(hangs), hangs[-1][:19]), fix=T("chk_hangs_fix"))
+    c.add("INFO", G("auto"), T("chk_inhibit", T("as_on") if ac.get("INHIBIT_SLEEP", "on") == "on" else T("as_off")))
+    # --- the latest run
+    last = latest_log()
+    if last:
+        c.add("INFO", G("lastrun"), f"{last.name}: {analyze_log(last)['summary']}")
+    return c
+
+
+def check_hri(c, hdev):
+    G = T("chk_g_hri")
+    c.add("OK", G, T("chk_hri_usb"))
+    if hdev:
+        t = os.path.realpath(hdev)
+        ok = os.access(t, os.R_OK | os.W_OK)
+        c.add("OK" if ok else "FAIL", G, T("chk_hri_port", hdev, t) + ("" if ok else T("chk_no_rw_suffix")),
+              fix="" if ok else T("chk_group_fix", serial_group()))
+    else:
+        c.add("FAIL", G, T("chk_hri_port_missing"), fix=T("chk_hri_replug"))
+    hids = [Path("/dev") / h.name for h in Path("/sys/class/hidraw").glob("hidraw*") if "26AA" in read_text(h / "device/uevent").upper()]
+    if hids:
+        bad = [str(h) for h in hids if not os.access(h, os.R_OK | os.W_OK)]
+        c.add("FAIL" if bad else "OK", G, T("chk_hri_hid", ", ".join(str(h) for h in hids)) + (T("chk_hri_hid_bad", ", ".join(bad)) if bad else ""),
+              fix=T("chk_root_tasks_fix") if bad else "")
+    else:
+        c.add("WARN", G, T("chk_hri_hid_none"))
+    if shutil.which("pactl") and run(["pactl", "info"], 5)[0] == 0:
+        _, out = run(["pactl", "list", "sinks"], 5)
+        _, out2 = run(["pactl", "list", "sources"], 5)
+        want = "HRI-200 A(CH1) USB Audio codec"
+        okname = f"Description: {want}" in out and f"Description: {want}" in out2
+        c.add("OK" if okname else "FAIL", G, T("chk_hri_audio_name", want, T("chk_match") if okname else T("chk_mismatch")),
+              fix="" if okname else T("chk_hri_audio_fix"))
+    else:
+        c.add("WARN", G, T("chk_audio_no_server"))
+
+
+def md5(p):
+    try:
+        return hashlib.md5(Path(p).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def check_wine_fixes(c):
+    fx, lib = WX_SHARE / "wine-fixes", WINE_DIR / "lib/wine/i386-windows"
+    same = [n for n in FIX_FILES if md5(fx / n) and md5(fx / n) == md5(lib / n)]
+    if len(same) == len(FIX_FILES):
+        c.add("OK", T("chk_g_emu"), T("chk_fixes_ok"))
+    else:
+        c.add("FAIL", T("chk_g_emu"), T("chk_fixes_missing", ", ".join(n for n in FIX_FILES if n not in same)),
+              detail=T("chk_fixes_detail"), fix=T("chk_reinstall_fix"))
+
+
+def cmd_netdebug():
+    print(col(T("chk_net_title", VERSION), 1))
+    host = os.uname().nodename
+    rc, out = run(["getent", "hosts", host], 5)
+    print(T("chk_net_host", host, out or T("chk_net_unresolved")))
+    rc, out = run(["ip", "-4", "route", "show", "default"], 5)
+    print(T("chk_net_route", out or T("chk_net_no_route")))
+    rc, out = run(["ip", "-brief", "address"], 5)
+    print(T("chk_net_adapters") + "\n  " + "\n  ".join(out.splitlines()))
+    rc, out = run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "8",
+                   "http://180.42.3.130/sv/UpdateInfoX_New.bin"], 15)
+    print(T("chk_net_update_server", out or T("chk_no_answer")) + (T("chk_net_normal") if out == "200" else ""))
+    rc, out = run("ss -lunp 2>/dev/null | grep -E ':461[0-9]{2}' || true", 5)
+    print(T("chk_net_udp") + "\n  " + ("\n  ".join(out.splitlines()) if out else T("chk_net_udp_none")))
+    if shutil.which("upnpc"):
+        rc, out = run(["upnpc", "-s"], 15)
+        ext = re.search(r"ExternalIPAddress = (\S+)", out)
+        print(T("chk_net_upnp_ok", ext.group(1)) if ext else T("chk_net_upnp_none"))
+    same = md5(WX_SHARE / "wine-fixes/wininet.dll") == md5(WINE_DIR / "lib/wine/i386-windows/wininet.dll")
+    print(T("chk_net_wininet", T("chk_installed") if same else T("chk_not_installed")))
+    _, top = run("ps -eo pcpu,args | grep -i 'wires-x\\.exe' | grep -v grep | head -1", 5)
+    if top:
+        cpu = top.split()[0]
+        print(T("chk_net_cpu", cpu) + (T("chk_net_cpu_high") if float(cpu or 0) > 90 else ""))
+    print("\n" + T("chk_net_share"))
+    return 0
+
+
+def print_env(c, brief=False):
+    groups = []
+    for i in c.items:
+        if i["group"] not in groups:
+            groups.append(i["group"])
+    print(col(T("chk_env_title", VERSION, f"{datetime.now():%Y-%m-%d %H:%M}"), 1))
+    for g in groups:
+        rows = [i for i in c.items if i["group"] == g]
+        if brief and all(r["status"] in ("OK", "INFO") for r in rows):
+            print(f"  {ICON['OK']} {g}")
+            continue
+        print(col(f"[{g}]", 1))
+        for r in rows:
+            if brief and r["status"] in ("OK", "INFO"):
+                continue
+            print(f"  {ICON[r['status']]} {r['title']}")
+            if r["detail"]:
+                print(f"      {r['detail']}")
+            if r["fix"] and r["status"] in ("FAIL", "WARN"):
+                print(col(f"      → {r['fix']}", 36))
+    f, w = c.count("FAIL"), c.count("WARN")
+    verdict = col(T("chk_ready"), 32) if f == 0 else col(T("chk_not_ready", f), 31)
+    print("\n" + T("chk_verdict", verdict, w))
+    return f
+
+
+# ====================================================================== log analysis
+CATS = ["audio", "network", "serial", "devenum", "emulator", "dotnet", "gui", "unknown"]
+
+
+def cat_name(k):
+    return T("chk_cat_" + k)
+
+
+def cat_hint(k):
+    return T("chk_hint_" + k)
+
+
+DLL_CAT = {}
+for _c, _dlls in {
+    "audio": "winmm mmdevapi winepulse winealsa dsound wdmaud msacm32 ksuser avrt audioses quartz dmusic",
+    "network": "ws2_32 wsock32 mswsock iphlpapi wininet winhttp hnetcfg upnp dnsapi netapi32 nsi urlmon httpapi rasapi32 sensapi",
+    "devenum": "setupapi cfgmgr32 newdev wbemprox wmi hid",
+    "dotnet": "mscoree clr mscorwks mscorlib",
+    "gui": "user32 comctl32 gdiplus riched20 riched32 uxtheme gdi32 msftedit oleaut32 shell32 mfc42 mfc140 mfc100",
+}.items():
+    for _d in _dlls.split():
+        DLL_CAT[_d] = _c
+COMM_FUNCS = re.compile(r"\b(SetCommState|GetCommState|WaitCommEvent|SetCommTimeouts|GetCommTimeouts|PurgeComm|ClearCommError|"
+                        r"EscapeCommFunction|SetCommMask|GetCommModemStatus|SetupComm|GetOverlappedResult|TransmitCommChar|BuildCommDCB)")
+
+
+def dll_category(name):
+    n = name.lower().split("\\")[-1].split("/")[-1]
+    n = re.sub(r"\.(dll|drv|sys|exe|so)$", "", n)
+    return DLL_CAT.get(n, ""), n
+
+
+def latest_log():
+    logs = sorted(LOGS.glob("run_*.log"), key=lambda p: p.stat().st_mtime) if LOGS.exists() else []
+    return logs[-1] if logs else None
+
+
+def read_meta(log):
+    meta = {}
+    for line in read_text(Path(str(log)[:-4] + ".meta")).splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            meta[k] = v
+    return meta
+
+
+def analyze_log(path):
+    lines = read_text(path).splitlines()
+    meta = read_meta(path)
+    score = {k: 0 for k in CATS}
+    ev, unimpl = [], []
+    crash_idx = None
+
+    def hit(cat, pts, line, note=""):
+        score[cat] += pts
+        if len(ev) < 14:
+            ev.append((cat_name(cat), (note + " " if note else "") + line.strip()[:200]))
+
+    loaded, last_comm = [], None
+    for i, line in enumerate(lines):
+        m = re.search(r"Loaded L\"([^\"]+)\"", line)
+        if m:
+            loaded.append((i, dll_category(m.group(1))[1]))
+        if "trace:comm" in line or "trace:serial" in line or COMM_FUNCS.search(line):
+            last_comm = (i, line)
+        m = re.search(r"to unimplemented function ([\w.]+)\.(\w+)", line)
+        if m:
+            cat, n = dll_category(m.group(1))
+            if not cat and COMM_FUNCS.search(m.group(2)):
+                cat = "serial"
+            unimpl.append(f"{m.group(1)}.{m.group(2)}")
+            hit(cat or "unknown", 6, line, T("chk_ev_unimpl"))
+            crash_idx = crash_idx if crash_idx is not None else i
+        if re.search(r"Unhandled (exception|page fault|illegal instruction|stack overflow)", line) or "wine: Unhandled" in line:
+            crash_idx = crash_idx if crash_idx is not None else i
+            ev.append((T("chk_ev_exception"), line.strip()[:200]))
+        if re.search(r"(?i)unimplemented opcode|SIGILL|box64.*fatal", line):
+            hit("emulator", 5, line)
+            crash_idx = crash_idx if crash_idx is not None else i
+        elif re.search(r"(?i)SIGSEGV with Access error|\[box64\].*error", line):
+            if score["emulator"] < 2:      # Wine uses SIGSEGV normally; weak evidence on its own
+                hit("emulator", 1, line)
+        m = re.match(r"\s*=?>?\s*\d+\s+0x[0-9a-f]+\s+in\s+(\S+)", line)
+        if m and crash_idx is not None and i - crash_idx < 40:
+            cat, n = dll_category(m.group(1))
+            if cat:
+                hit(cat, 4, line, T("chk_ev_where"))
+        if re.search(r"err:(winmm|mmdevapi|pulse|wave|dsound|alsa)", line) or \
+           re.search(r"(?i)(no (sound|audio) (devices?|card)|waveInOpen.*(fail|err)|Unable to connect to pulse|pa_context_connect)", line):
+            hit("audio", 2 if score["audio"] < 6 else 0, line)
+        if re.search(r"err:(winsock|iphlpapi|wininet|winhttp|hnetcfg|upnp)", line):
+            hit("network", 1 if score["network"] < 3 else 0, line)
+        if re.search(r"err:(comm|serial)", line):
+            hit("serial", 2 if score["serial"] < 6 else 0, line)
+        if re.search(r"err:(setupapi|cfgmgr32|wbemprox)", line):
+            hit("devenum", 1 if score["devenum"] < 3 else 0, line)
+        if re.search(r"(?i)mscoree|wine mono is not installed|CLR(Create|Runtime)", line) and "err:" in line:
+            hit("dotnet", 4, line)
+    near_dlls = []
+    if crash_idx is not None:
+        near_dlls = [n for i, n in loaded if crash_idx - 400 < i < crash_idx][-6:]
+        for n in near_dlls[-3:]:
+            cat, _ = dll_category(n)
+            if cat:
+                score[cat] += 1
+        if last_comm and crash_idx - last_comm[0] < 30:
+            score["serial"] += 2
+            ev.append((cat_name("serial"), T("chk_ev_last_serial") + " " + last_comm[1].strip()[:160]))
+    rc = meta.get("exit_code")
+    crashed = crash_idx is not None or (rc not in (None, "", "0"))
+    stopped = False
+    try:   # ended with wiresx --stop (Wine is killed, so the exit code is not 0): not a crash
+        st = datetime.strptime(meta.get("started", ""), "%Y-%m-%d %H:%M:%S").timestamp()
+        sf = HOME / ".cache/wiresx-lab/stop-requested"
+        stopped = sf.exists() and sf.stat().st_mtime >= st and crash_idx is None
+    except ValueError:
+        pass
+    if stopped:
+        crashed = False
+    ranked = sorted(((v, k) for k, v in score.items() if v > 0), reverse=True)
+    if crashed and not ranked:
+        ranked = [(1, "unknown")]
+    if stopped:
+        summary = T("chk_sum_stopped")
+    elif not crashed:
+        summary = T("chk_sum_ok") + (T("chk_sum_exit", rc) if rc else "")
+    else:
+        summary = T("chk_sum_crash", ", ".join(cat_name(k) for _, k in ranked[:3]))
+    return {"file": str(path), "crashed": crashed, "exit_code": rc, "meta": meta, "ranked": ranked,
+            "evidence": ev, "unimplemented": sorted(set(unimpl)), "near_dlls": near_dlls, "summary": summary}
+
+
+def print_analysis(a, brief=False):
+    print(col(T("chk_log_title", Path(a["file"]).name), 1))
+    m = a["meta"]
+    if m:
+        print("   " + T("chk_log_meta", m.get("profile", "?"), m.get("audio", "?"), m.get("exit_code", "?"), m.get("seconds", "?")))
+    print(f"   {a['summary']}")
+    if not a["crashed"]:
+        return
+    if a["unimplemented"]:
+        print(col("   " + T("chk_ev_unimpl") + " " + ", ".join(a["unimplemented"]), 33))
+    for pts, k in a["ranked"][: (1 if brief else 3)]:
+        print(f"   {ICON['WARN']} " + T("chk_log_cause", cat_name(k), pts))
+        print(col(f"      → {cat_hint(k)}", 36))
+    if brief:
+        print("   " + T("chk_log_more"))
+        return
+    if a["near_dlls"]:
+        print("   " + T("chk_log_near") + " " + ", ".join(a["near_dlls"]))
+    if a["evidence"]:
+        print("   " + T("chk_log_evidence"))
+        for cat, line in a["evidence"]:
+            print(f"     [{cat}] {line}")
+
+
+# ====================================================================== interactive test
+STEP_KEYS = ["startup", "radio", "tx_idle", "connect", "rx", "tx_room", "exit"]
+NEEDS = {"rx": "connect", "tx_room": "connect", "radio": "startup", "tx_idle": "startup", "connect": "startup"}
+ARM = os.uname().machine == "aarch64"
+
+
+def step_title(k):
+    return T("chk_step_" + k)
+
+
+def step_q(k):
+    return T("chk_stepq_" + k)
+
+
+def mark(v):
+    return {"ok": col("[OK]", 32), "crash": col(T("chk_mark_crash"), 31), "error": col(T("chk_mark_error"), 33),
+            "skip": col("[-]", 2), "na": col(T("chk_mark_na"), 2), "hang": col(T("chk_mark_hang"), 31)}[v]
+
+
+def ask(prompt, choices, proc=None):
+    """Ask; with proc, returns 'crash' when the process ends while waiting"""
+    keys = "/".join(f"{k}={v}" for k, v in choices.items())
+    print(f"\n{col('?', 36)} {prompt}\n   [{keys}] > ", end="", flush=True)
+    while True:
+        if proc is not None and proc.poll() is not None:
+            print(col("\n   " + T("chk_detected_exit"), 33))
+            return "crash"
+        r, _, _ = select.select([sys.stdin], [], [], 0.5)
+        if r:
+            raw = sys.stdin.readline()
+            if raw == "":
+                raise KeyboardInterrupt
+            a = raw.strip().lower()
+            if a in choices:
+                return a
+            print(f"   [{keys}] > ", end="", flush=True)
+
+
+def launch(profile, audio, tag):
+    before = set(LOGS.glob("run_*.log")) if LOGS.exists() else set()
+    proc = subprocess.Popen([kit("wiresx"), "--wait", "--debug", "diag", "--profile", profile, "--audio", audio, "--tag", tag],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(40):
+        new = set(LOGS.glob("run_*.log")) - before
+        if new:
+            return proc, sorted(new)[-1]
+        time.sleep(0.25)
+    return proc, None
+
+
+def stop(proc):
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(10)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    run([kit("wx-wineserver"), "-k"], 15)
+    time.sleep(2)
+
+
+def ask_step(key, proc):
+    yes, crash, err = T("chk_a_ok"), T("chk_a_crash"), T("chk_a_error")
+    if key == "startup":
+        a = ask(step_q(key), {"o": T("chk_a_shown"), "x": crash, "h": T("chk_a_hang")}, proc)
+    elif key == "rx":
+        a = ask(step_q(key), {"o": T("chk_a_nocrash"), "x": crash, "e": err, "s": T("chk_a_skip")}, proc)
+    else:
+        a = ask(step_q(key), {"o": yes, "x": crash, "e": err}, proc)
+    return {"o": "ok", "x": "crash", "e": "error", "s": "skip", "h": "hang", "crash": "crash"}[a]
+
+
+def run_trial(name, profile, audio):
+    print(col("\n" + T("chk_trial_title", name, profile, T("chk_yes") if audio == "on" else T("chk_no")), 1))
+    res = {k: "na" for k in STEP_KEYS}
+    logs, idx = [], 0
+    while idx < len(STEP_KEYS):
+        proc, log = launch(profile, audio, name)
+        if log:
+            logs.append(str(log))
+        print("   " + T("chk_trial_started", log.name if log else "..."))
+        if idx > 0 and ask(T("chk_trial_restarted"), {"o": T("chk_a_shown"), "x": T("chk_a_crash")}, proc) != "o":
+            print(col("   " + T("chk_trial_crash_again"), 31))
+            stop(proc)
+            break
+        crashed = None
+        while idx < len(STEP_KEYS):
+            key = STEP_KEYS[idx]
+            dep = NEEDS.get(key)
+            if dep and res.get(dep) not in ("ok", "error"):
+                idx += 1
+                continue
+            if key == "exit":
+                print(f"\n{col('?', 36)} {step_q(key)}")
+                try:
+                    proc.wait(180)
+                    res[key] = "ok"
+                except subprocess.TimeoutExpired:
+                    res[key] = "hang"
+                idx += 1
+                break
+            res[key] = ask_step(key, proc)
+            idx += 1
+            if res[key] in ("crash", "hang"):
+                crashed = key
+                break
+        stop(proc)
+        if not crashed:
+            break
+        print(col("   " + T("chk_trial_crashed_at" if res[crashed] == "crash" else "chk_trial_hung_at", step_title(crashed)), 31))
+        if crashed == "startup":
+            break
+        rest = [k for k in STEP_KEYS[idx:] if k != "exit" and res.get(NEEDS.get(k, "startup")) in ("ok", "error")]
+        if not rest or ask(T("chk_trial_continue", ", ".join(step_title(k) for k in rest)),
+                           {"y": T("ui_yes"), "n": T("ui_no")}) != "y":
+            break
+    analyses = [analyze_log(l) for l in logs]
+    passed = all(res[k] in ("ok", "skip") for k in STEP_KEYS[:6])
+    print("   " + T("chk_trial_result") + " " + "  ".join(f"{step_title(k)}{mark(res[k])}" for k in STEP_KEYS))
+    for a in analyses:
+        if a["crashed"]:
+            print_analysis(a, brief=True)
+    return {"name": name, "profile": profile, "audio": audio, "steps": res, "passed": passed, "logs": logs,
+            "analyses": [{k: a[k] for k in ("file", "crashed", "summary", "ranked", "unimplemented", "near_dlls", "evidence")}
+                         for a in analyses]}
+
+
+def verdict(trials, first_run):
+    out = []
+    by = {(t["profile"], t["audio"]): t for t in trials}
+    base, noaudio = by.get(("standard", "on")), by.get(("standard", "off"))
+    fixed_by = [t for t in trials if t["profile"] != "standard" and t["passed"]]
+    if base and base["passed"]:
+        if noaudio and not noaudio["passed"]:
+            out.append((T("chk_v_confirmed"), cat_name("audio"), T("chk_v_audio")))
+        elif noaudio and noaudio["passed"]:
+            out.append((T("chk_v_confirmed"), T("chk_v_solved_title"), T("chk_v_solved")))
+        else:
+            out.append(("OK", T("chk_v_all_ok_title"), T("chk_v_all_ok")))
+    elif fixed_by:
+        t = fixed_by[0]
+        out.append((T("chk_v_confirmed"), T("chk_v_box64_title"), T("chk_v_box64", t["profile"], t["profile"])))
+    elif base:
+        failed = [k for k, v in base["steps"].items() if v in ("crash", "hang")]
+        scores = {}
+        for t in trials:
+            for a in t["analyses"]:
+                for pts, k in a["ranked"]:
+                    scores[k] = scores.get(k, 0) + pts
+        unimpl = sorted({u for t in trials for a in t["analyses"] for u in a["unimplemented"]})
+        where = ", ".join(step_title(k) for k in failed) or "?"
+        if base["steps"]["startup"] == "crash" and first_run:
+            scores["devenum"] = scores.get("devenum", 0) + 3
+        if "connect" in failed and base["steps"]["tx_idle"] == "ok":
+            scores["network"] = scores.get("network", 0) + 2
+        if "tx_idle" in failed:
+            scores["serial"] = scores.get("serial", 0) + 2
+        if "rx" in failed or "tx_room" in failed:
+            scores["audio"] = scores.get("audio", 0) + 1
+            scores["serial"] = scores.get("serial", 0) + 1
+        ranked = sorted(((v, k) for k, v in scores.items()), reverse=True)
+        msg = T("chk_v_where", where) + (T("chk_v_box64_no") if ARM else "")
+        if unimpl:
+            msg += " " + T("chk_v_unimpl", ", ".join(unimpl))
+        out.append((T("chk_v_estimate"), ", ".join(cat_name(k) for _, k in ranked[:2]) or "?", msg))
+        for _, k in ranked[:2]:
+            out.append((T("chk_v_next"), cat_name(k), cat_hint(k)))
+    return out
+
+
+def cmd_test():
+    if not sys.stdin.isatty():
+        print(T("chk_test_need_terminal"))
+        return 2
+    print(col(T("chk_test_title", VERSION), 1))
+    print(T("chk_test_intro"))
+    print(col(T("chk_test_tx_warning"), 33))
+    c = check_env(quick=True)
+    fails = [i for i in c.items if i["status"] == "FAIL"]
+    if fails:
+        print(col("\n" + T("chk_test_env_fail"), 31))
+        for i in fails:
+            print(f"  {ICON['FAIL']} {i['title']}  → {i['fix']}")
+        if ask(T("chk_test_continue"), {"y": T("ui_yes"), "n": T("ui_no")}) != "y":
+            return 1
+    first_run = ask(T("chk_test_first"), {"y": T("ui_yes"), "n": T("ui_no")}) == "y"
+    trials = [run_trial("T1", "standard", "on")]
+    if trials[0]["passed"]:
+        if ask(T("chk_test_try_noaudio"), {"y": T("ui_yes"), "n": T("ui_no")}) == "y":
+            trials.append(run_trial("T2", "standard", "off"))
+    elif trials[0]["steps"]["startup"] in ("crash", "hang") and first_run:
+        print(col("\n" + T("chk_test_redo_ports"), 33))
+        run([kit("wx-prefix"), "ports"], 120)
+        trials.append(run_trial("T1b", "standard", "on"))
+    if ARM and not any(t["passed"] for t in trials):
+        if ask(T("chk_test_try_box64"), {"y": T("ui_yes"), "n": T("ui_no")}) == "y":
+            for n, p in enumerate(("strongmem1", "strongmem2", "strongmem3"), start=3):
+                t = run_trial(f"T{n}", p, "on")
+                trials.append(t)
+                if t["passed"]:
+                    break
+            else:
+                if ask(T("chk_test_try_nodynarec"), {"y": T("ui_yes"), "n": T("ui_no")}) == "y":
+                    trials.append(run_trial("T6", "nodynarec", "on"))
+    v = verdict(trials, first_run)
+    print(col("\n" + T("chk_verdict_title"), 1))
+    for kind, title, msg in v:
+        print(f"  [{kind}] {col(title, 1)}\n      {msg}")
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    rf = RESULTS / f"test_{datetime.now():%Y%m%d_%H%M%S}.json"
+    rf.write_text(json.dumps({"version": VERSION, "at": datetime.now().isoformat(timespec="seconds"),
+                              "first_run": first_run, "trials": trials, "verdict": v}, ensure_ascii=False, indent=1))
+    print("\n" + T("chk_saved", rf))
+    print(T("chk_test_share"))
+    return 0
+
+
+# ====================================================================== report
+def cmd_report():
+    c = check_env(quick=False)
+    lines = [f"===== WXLAB REPORT BEGIN appimage v{VERSION} {datetime.now():%Y-%m-%d %H:%M} ====="]
+    lines.append(f"arch={os.uname().machine} wine_lang={wine_lang()} ui={LANG} session={os.environ.get('XDG_SESSION_TYPE', '?')}/{os.environ.get('XDG_CURRENT_DESKTOP', '?')}")
+    for i in c.items:
+        lines.append(f"[{i['status']}] {i['group']}: {i['title']}" + (f" → {i['fix']}" if i["fix"] and i["status"] in ("FAIL", "WARN") else ""))
+    res = sorted(RESULTS.glob("test_*.json")) if RESULTS.exists() else []
+    if res:
+        d = json.loads(read_text(res[-1]))
+        lines.append(f"--- test {res[-1].name} (first_run: {d.get('first_run')})")
+        for t in d["trials"]:
+            lines.append(f"{t['name']} {t['profile']}/audio-{t['audio']}: " + " ".join(f"{k}={v}" for k, v in t["steps"].items()))
+            for a in t["analyses"]:
+                if a["crashed"]:
+                    lines.append(f"  log {Path(a['file']).name}: {a['summary']}")
+                    if a["unimplemented"]:
+                        lines.append("  unimplemented: " + ", ".join(a["unimplemented"]))
+                    if a["near_dlls"]:
+                        lines.append("  near_dlls: " + ", ".join(a["near_dlls"]))
+                    for cat, l in a["evidence"][:8]:
+                        lines.append(f"  [{cat}] {l}")
+        for kind, title, msg in d["verdict"]:
+            lines.append(f"verdict[{kind}] {title}: {msg}")
+    else:
+        last = latest_log()
+        if last:
+            a = analyze_log(last)
+            lines.append(f"--- latest log {last.name}: {a['summary']}")
+            for cat, l in a["evidence"][:10]:
+                lines.append(f"  [{cat}] {l}")
+            lines.append("--- log tail (40)")
+            lines += ["  " + l[:220] for l in read_text(last).splitlines()[-40:]]
+    lines.append("===== WXLAB REPORT END =====")
+    text = "\n".join(lines)
+    print(text)
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    f = REPORTS / f"report_{datetime.now():%Y%m%d_%H%M%S}.txt"
+    f.write_text(text + "\n")
+    print("\n" + T("chk_saved", f))
+    return 0
+
+
+def offer_fixes(c):
+    for i in c.items:
+        if i.get("action") and i["status"] in ("FAIL", "WARN"):
+            if input(col("\n→ " + T("chk_fix_ask", i["action_label"]) + " [y/N] > ", 36)).strip().lower() == "y":
+                if run(["pgrep", "-if", r"wires-x\.exe"], 5)[0] == 0:
+                    print("   " + T("chk_stopping_wiresx"))
+                    run([kit("wiresx"), "--stop"], 30)
+                rc, out = run(i["action"], 120)
+                print("   " + (T("chk_fix_done") if rc == 0 else T("chk_fix_failed")) + (f"\n{out}" if out else ""))
+
+
+def cmd_menu():
+    while True:
+        print(col("\n== " + T("chk_title"), 1))
+        print(T("chk_menu"))
+        try:
+            a = input("> ").strip().lower()
+        except EOFError:
+            return 0
+        if a == "1":
+            ce = check_env()
+            print_env(ce)
+            offer_fixes(ce)
+        elif a == "2":
+            cmd_test()
+        elif a == "3":
+            last = latest_log()
+            print_analysis(analyze_log(last)) if last else print(T("chk_no_log"))
+        elif a == "4":
+            cmd_report()
+        elif a == "5":
+            cmd_netdebug()
+        elif a == "6":
+            subprocess.call([kit("wx-root-tasks")])
+        elif a in ("q", ""):
+            return 0
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "env"
+    opts = set(a for a in argv[2:] if a.startswith("--"))
+    args = [a for a in argv[2:] if not a.startswith("--")]
+    LOGS.mkdir(parents=True, exist_ok=True)
+    if cmd == "env":
+        ce = check_env(quick="--quick" in opts)
+        f = print_env(ce, brief="--brief" in opts)
+        if "--fix" in opts:
+            offer_fixes(ce)
+        return 1 if f else 0
+    if cmd == "log":
+        p = Path(args[0]) if args else latest_log()
+        if not p or not p.exists():
+            print(T("chk_no_log"))
+            return 1
+        print_analysis(analyze_log(p), brief="--brief" in opts)
+        return 0
+    if cmd == "test":
+        return cmd_test()
+    if cmd == "report":
+        return cmd_report()
+    if cmd == "netdebug":
+        return cmd_netdebug()
+    if cmd == "menu":
+        return cmd_menu()
+    if cmd in ("--version", "version"):
+        print(VERSION)
+        return 0
+    print(__doc__)
+    return 0 if cmd in ("-h", "--help", "help") else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except KeyboardInterrupt:
+        print("\n" + T("chk_interrupted"))
+        sys.exit(130)

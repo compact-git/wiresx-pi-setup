@@ -1,0 +1,259 @@
+#!/usr/bin/env bash
+# Starts WIRES-X
+#   wiresx                      … start and return at once (the menu item does this). Logs in ~/wiresx-lab/logs/
+#   wiresx --wait               … wait until WIRES-X ends (and stop Wine then)
+#   wiresx --debug diag|deep    … write a detailed log (slower; connecting to a room may time out)
+#   wiresx --profile strongmem1 … box64 settings for this run (ARM only: standard / strongmem1-3 / nodynarec)
+#   wiresx --device auto|hri200|pdn … the device for this run only (default: "Device" in WIRES-X Settings)
+#   wiresx --audio on|off|keep  … create / remove / leave the virtual audio devices (default: remove)
+#   wiresx --strace             … also record serial system calls (use with --wait)
+#   wiresx --stop               … stop WIRES-X (Wine)
+#   wiresx --list-profiles
+set -uo pipefail
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+mkdir -p "$LOGS"
+PROFILE="$(cat "$LAB/default-profile" 2>/dev/null || echo standard)"; DEBUG="off"; AUDIO="auto"; STRACE=0; TAG=""; WAIT=0
+DEVCONF="$WX_CONF_DIR/device.conf"; WX_DEVICE=auto
+# shellcheck disable=SC1090
+[ -f "$DEVCONF" ] && . "$DEVCONF"
+UNATTENDED="${WX_UNATTENDED:-0}"      # 1 when started by autostart / the watchdog (no questions on screen)
+
+profile_env() {
+  case "$1" in
+    standard)   echo "" ;;
+    strongmem1) echo "BOX64_DYNAREC_STRONGMEM=1" ;;
+    strongmem2) echo "BOX64_DYNAREC_STRONGMEM=2 BOX64_DYNAREC_SAFEFLAGS=2" ;;
+    strongmem3) echo "BOX64_DYNAREC_STRONGMEM=3 BOX64_DYNAREC_SAFEFLAGS=2 BOX64_DYNAREC_BIGBLOCK=0" ;;
+    nodynarec)  echo "BOX64_DYNAREC=0" ;;
+    *) return 1 ;;
+  esac
+}
+debug_env() {
+  local base="+seh,+loaddll,err+all,fixme-all"
+  case "$1" in
+    off)  echo "err+all,fixme-all" ;;
+    diag) echo "$base" ;;
+    deep) echo "$base,+comm,+serial,+setupapi,+winmm,+mmdevapi,+pulse,+winsock,+iphlpapi" ;;
+    *) return 1 ;;
+  esac
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --profile) PROFILE="$2"; shift ;;
+    --debug) DEBUG="$2"; shift ;;
+    --audio) AUDIO="$2"; shift ;;
+    --device) WX_DEVICE="$2"; shift ;;
+    --strace) STRACE=1 ;;
+    --tag) TAG="$2"; shift ;;
+    --wait|--foreground) WAIT=1 ;;
+    --stop) mkdir -p "$WX_STATE_DIR"; touch "$WX_STATE_DIR/stop-requested"   # tell the watchdog it was stopped on purpose
+            "$WX_BIN/wx-wineserver" -k 2>/dev/null; _tl run_stopped; exit 0 ;;
+    --list-profiles) for p in standard strongmem1 strongmem2 strongmem3 nodynarec; do printf '%-11s %s\n' "$p" "$(profile_env $p)"; done; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    *) break ;;
+  esac
+  shift
+done
+[ "$(uname -m)" = x86_64 ] && PROFILE=standard      # box64 profiles are for ARM only
+PENV=$(profile_env "$PROFILE") || { _tl run_bad_profile "$PROFILE" >&2; exit 2; }
+WDBG=$(debug_env "$DEBUG") || { _tl run_bad_debug "$DEBUG" >&2; exit 2; }
+BOXLOG=0; BOXDBG=""
+[ "$DEBUG" != off ] && BOXLOG=1
+[ "$DEBUG" = deep ] && BOXDBG="BOX64_SHOWSEGV=1 BOX64_SHOWBT=1"
+
+wx_display_fix
+[ -n "${DISPLAY:-}" ] || { _tl run_no_display >&2; exit 4; }
+
+# The WIRES-X program (not the copy the installer leaves in AppData)
+find_exe() {
+  if [ -f "$LAB/wiresx.path" ] && [ -f "$(cat "$LAB/wiresx.path")" ]; then cat "$LAB/wiresx.path"; return; fi
+  find "$WINEPREFIX/drive_c" -type f -iname 'wires-x.exe' -not -ipath '*/appdata/*' -not -ipath '*/windows/installer/*' 2>/dev/null | head -1
+}
+EXE=$(find_exe)
+UI_CLASS=wiresx-lab-wiresx; UI_TITLE="WIRES-X"
+# shellcheck source=../lib/ui.sh
+. "$WX_ROOT/lib/ui.sh"
+if [ -z "$EXE" ]; then
+  _tl run_not_installed >&2
+  [ "$UNATTENDED" != 1 ] && ui_have && ui_warn "$(_t run_not_installed)"
+  exit 3
+fi
+mkdir -p "$LAB"; echo "$EXE" >"$LAB/wiresx.path"
+
+if wx_running; then _tl run_already; exit 0; fi
+
+# ---- Which device (HRI-200 / PDN) to use; register only its port
+#   An HRI-200 entry left behind stops WIRES-X with SIO ERROR when it runs with PDN (until OK is pressed)
+HRI=0; PDN=0
+wx_have_hri && HRI=1
+wx_have_pdn && PDN=1
+LASTF="$WX_CONF_DIR/device.last"; LAST=$(cat "$LASTF" 2>/dev/null || echo hri200)
+ask_ok() { [ "$UNATTENDED" = 1 ] && return 1; ui_have; }
+WANT=""
+case "$WX_DEVICE" in
+  auto)
+    if [ $HRI = 1 ] && [ $PDN = 1 ]; then
+      WANT="$LAST"
+      if ask_ok; then
+        if [ "$LAST" = pdn ]; then ui_question "$(_t run_both_connected)" "PDN" "HRI-200" && WANT=pdn || WANT=hri200
+        else ui_question "$(_t run_both_connected)" "HRI-200" "PDN" && WANT=hri200 || WANT=pdn; fi
+      fi
+    elif [ $HRI = 1 ]; then WANT=hri200
+    elif [ $PDN = 1 ]; then WANT=pdn
+    else
+      WANT=both      # neither is visible: keep both entries, the HRI-200 first
+      if ask_ok; then ui_question "$(_t run_no_device)" "$(_t run_start_anyway)" "$(_t run_cancel)" || exit 0; fi
+    fi ;;
+  hri200|pdn)
+    WANT="$WX_DEVICE"
+    have=$([ "$WANT" = hri200 ] && echo $HRI || echo $PDN)
+    if [ "$have" != 1 ] && ask_ok; then
+      other=$([ "$WANT" = hri200 ] && echo pdn || echo hri200)
+      label=$([ "$WANT" = hri200 ] && echo "HRI-200" || _t run_pdn_cable)
+      olabel=$([ "$other" = hri200 ] && echo "HRI-200" || echo "PDN")
+      ohave=$([ "$other" = hri200 ] && echo $HRI || echo $PDN)
+      if ui_yad; then
+        btn=(); [ "$ohave" = 1 ] && btn=(--button="$(_t run_use_other "$olabel"):2")
+        _yad --image=dialog-warning --width=480 --fixed --text="$(_esc "$(_t run_device_missing "$label")")" \
+          "${btn[@]}" --button="$(_t run_cancel):1" --button="$(_t run_start_anyway):0"; rc=$?
+      else ui_question "$(_t run_device_missing "$label")" "$(_t run_start_anyway)" "$(_t run_cancel)"; rc=$?; fi
+      case $rc in 2) WANT="$other" ;; 0) ;; *) exit 0 ;; esac
+    fi ;;
+  *) _tl run_bad_device >&2; exit 2 ;;
+esac
+CUR=$("$WX_BIN/wx-prefix" ports --status 2>/dev/null || echo both)
+# Also redo it when the device is now at another path (e.g. no by-id name and the ttyUSB number changed)
+moved=0
+pe="$WINEPREFIX/.wx-lab/ports.env"
+for k in pdn:DEVICE hri200:DEVICE_HRI; do
+  p=$(wx_find_port "${k%%:*}")
+  [ -n "$p" ] && [ "$p" != "$(sed -n "s/^${k#*:}=//p" "$pe" 2>/dev/null | tail -1)" ] && moved=1
+done
+if [ "$WANT" != "$CUR" ] || [ "$moved" = 1 ]; then
+  _tl run_switch_ports "$CUR" "$WANT"
+  "$WX_BIN/wx-prefix" ports --use "$WANT" >/dev/null 2>&1 || _tl run_switch_failed "$WANT" >&2
+fi
+case "$WANT" in hri200|pdn) mkdir -p "$WX_CONF_DIR"; echo "$WANT" >"$LASTF" ;; esac
+IFACE="none"; [ "$WANT" = hri200 ] && IFACE=hri200; [ "$WANT" = pdn ] && IFACE=pdn
+[ "$WANT" = both ] && { [ $HRI = 1 ] && IFACE=hri200 || { [ $PDN = 1 ] && IFACE=pdn; }; }
+# Audio: WIRES-X picks the HRI-200 by name, and PDN (digital) does not use an audio device
+#   → no virtual audio device is needed. Remove one left by an earlier version.
+[ "$AUDIO" = auto ] && AUDIO=off
+case "$AUDIO" in
+  on)  "$WX_BIN/wx-audio" on >/dev/null 2>&1 || _tl run_audio_failed >&2 ;;
+  off) "$WX_BIN/wx-audio" off >/dev/null 2>&1 || true ;;
+  keep) ;;
+  *) _tl run_bad_audio >&2; exit 2 ;;
+esac
+
+TS=$(date +%Y%m%d_%H%M%S)
+LOG="$LOGS/run_${TS}_${PROFILE}_${IFACE}_audio-${AUDIO}${TAG:+_$TAG}.log"
+META="${LOG%.log}.meta"
+{
+  echo "started=$(date '+%F %T')"
+  echo "kit=appimage $(wx_version)"
+  echo "exe=$EXE"; echo "profile=$PROFILE"; echo "profile_env=$PENV"; echo "debug=$DEBUG"; echo "interface=$IFACE"
+  echo "audio=$AUDIO"; echo "ports=$WANT"; echo "tag=$TAG"
+  echo "device=$(readlink -f "$(wx_find_port pdn)" 2>/dev/null)"; echo "device_hri=$(readlink -f "$(wx_find_port hri200)" 2>/dev/null)"
+  echo "wine_lang=$(wx_wine_lang)"; echo "session=${XDG_SESSION_TYPE:-?}/${XDG_CURRENT_DESKTOP:-?}"; echo "xmodifiers=${XMODIFIERS:-}"
+} >"$META"
+
+# Japanese input reaches Wine only through XIM. An input method that runs without an XIM server
+# (on Wayland desktops, or when it started before the screen was ready) means Japanese cannot be typed.
+# Only tell the user; the input method is never restarted here (that would freeze programs using it).
+INPUT=$("$WX_BIN/wx-input" status 2>/dev/null | tr '\n' ' ')
+echo "input=$INPUT" >>"$META"
+case " $INPUT " in
+  *" im=none "*) ;;
+  *" xim=none "*)
+    if [[ " $INPUT " == *" session=wayland "* ]]; then XIM_MSG=$(_t run_xim_wayland); else XIM_MSG=$(_t run_xim_missing); fi
+    printf '%s %s\n' "$(date '+%F %T')" "$XIM_MSG" >>"$LOGS/kit.log"
+    [ "$UNATTENDED" != 1 ] && ui_have && { ui_warn "$XIM_MSG" </dev/null >/dev/null 2>&1 & }
+    ;;
+esac
+
+# Settings (WIRES-X Settings)
+STARTUP_MIN=5; INHIBIT_SLEEP=on
+# shellcheck disable=SC1090
+[ -f "$WX_CONF_DIR/autostart.conf" ] && . "$WX_CONF_DIR/autostart.conf"
+[[ "$STARTUP_MIN" =~ ^[0-9]+$ ]] && [ "$STARTUP_MIN" -ge 1 ] || STARTUP_MIN=5
+
+# The main window did not appear within STARTUP_MIN minutes: a confirmation screen may be waiting.
+# Save the screen and tell the user (nothing is clicked automatically).
+no_main_window() {
+  local shot="$LOGS/stuck_$(date +%Y%m%d_%H%M%S).png"
+  if command -v scrot >/dev/null; then scrot -o "$shot" 2>/dev/null
+  elif command -v import >/dev/null; then import -window root "$shot" 2>/dev/null; fi
+  { echo "no_main_window=$(date '+%F %T')"; [ -f "$shot" ] && echo "screenshot=$shot"; } >>"$META"
+  printf '%s %s\n' "$(date '+%F %T')" "$(_t run_no_main_log "$STARTUP_MIN")" >>"$LOGS/watchdog.log"
+  local extra=""; [ -f "$shot" ] && extra=$(_t run_screen_saved "${shot##*/}")
+  ui_have && ui_warn "$(_t run_no_main_window "$STARTUP_MIN")${extra}" &
+}
+
+# When WIRES-X does not fit on the screen (the ONLINE line at the bottom is hidden), maximize it.
+# The check counts the title bar and frame, against the usable area without the panels (_NET_WORKAREA).
+# After maximizing, it watches for a minute: WIRES-X may restore its own size when the ID activation
+# screen opens, and then it is maximized again. WX_FIT_WINDOW=off in autostart.conf turns this off.
+fit_window() {
+  local i line id warn_at=$((STARTUP_MIN * 30))
+  wx_have_python || return 0
+  for i in $(seq 1 $((warn_at + 30))); do
+    sleep 2
+    line=$(wx_xwin main 2>/dev/null) || line=""
+    if [ -z "$line" ]; then
+      wx_running || [ "$i" -lt 30 ] || return 0
+      [ "$i" = "$warn_at" ] && no_main_window
+      continue
+    fi
+    [ "${WX_FIT_WINDOW:-auto}" = off ] && return 0
+    read -r id _ <<<"$line"
+    sleep 2
+    wx_xwin fit "$id" --watch 60 >>"$META" 2>/dev/null
+    return 0
+  done
+}
+
+run_wiresx() {
+  cd "$(dirname "$EXE")" || exit 3
+  # Wake Wine first, so USB devices (HRI-200 etc.) are registered before WIRES-X starts
+  if ! pgrep -u "$(id -u)" -x wineserver >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -f 'bin/wineserver' >/dev/null 2>&1; then
+    WINEDEBUG=-all BOX64_LOG=0 "$WX_BIN/wx-wine" cmd /c exit >/dev/null 2>&1 || true
+    sleep 3
+  fi
+  # No sleep / suspend while WIRES-X runs (only while it runs; the system settings are not changed)
+  local inh=""
+  if [ "$INHIBIT_SLEEP" = on ] && command -v systemd-inhibit >/dev/null; then
+    systemd-inhibit --what=sleep:idle --who="WIRES-X" --why="$(_t run_inhibit_why)" --mode=block sleep infinity >/dev/null 2>&1 &
+    inh=$!
+  fi
+  # shellcheck disable=SC2086
+  set -- env $PENV WINEDEBUG="$WDBG" BOX64_LOG="$BOXLOG" $BOXDBG "$WX_BIN/wx-wine" "$EXE"
+  if [ "$STRACE" = 1 ] && command -v strace >/dev/null; then
+    set -- strace -f -tt -s 64 -xx -e trace=openat,close,ioctl,read,write -o "${LOG%.log}.strace" "$@"
+  fi
+  local start rc end
+  start=$(date +%s)
+  fit_window </dev/null >/dev/null 2>&1 &
+  "$@" >"$LOG" 2>&1
+  rc=$?
+  end=$(date +%s)
+  [ -n "$inh" ] && kill "$inh" 2>/dev/null
+  # Stop Wine when WIRES-X ends (a left-over Wine can make the next command hang)
+  "$WX_BIN/wx-wineserver" -k 2>/dev/null || true
+  { echo "ended=$(date '+%F %T')"; echo "exit_code=$rc"; echo "seconds=$((end - start))"; } >>"$META"
+  return $rc
+}
+
+_tl run_starting "$IFACE" "$WANT" "$LOG"
+_tl run_wait_note
+if [ "$WAIT" = 1 ]; then
+  run_wiresx; RC=$?
+  _tl run_ended "$RC"
+  "$WX_BIN/wx-check" log "$LOG" --brief 2>/dev/null || true
+  exit $RC
+fi
+( trap '' HUP; run_wiresx ) </dev/null >/dev/null 2>&1 &
+disown
+exit 0

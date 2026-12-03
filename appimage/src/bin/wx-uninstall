@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Removes the WIRES-X Linux Kit (the AppImage edition) from your home folder
+#   wx-uninstall        … asks first (window or terminal)
+#   wx-uninstall --yes  … no question
+# Removed: ~/.local/share/wiresx (Wine, box64, the kit's programs), the menu items and submenu,
+#          the HRI-200 audio name setting, the ~/.local/bin commands, the autostart entries.
+# Kept:    the WIRES-X folder (~/.wine-wiresx: WIRES-X itself, its settings and ID), ~/wiresx-lab (logs),
+#          ~/.config/wiresx-lab (kit settings). Delete them yourself if you no longer need them.
+# System settings made with the administrator password (group, udev rule, language, kernel) are not
+# changed; the commands to undo them are shown (wx-root-tasks --undo).
+set -uo pipefail
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+UI_CLASS=wiresx-lab-settings; UI_TITLE="$(_t un_title)"
+# shellcheck source=../lib/ui.sh
+. "$WX_ROOT/lib/ui.sh"
+
+if [ "${1:-}" != --yes ]; then
+  if ui_have && [ ! -t 0 ]; then
+    ui_question "$(_t un_confirm "$WX_ROOT" "$WINEPREFIX")" "$(_t un_do)" "$(_t run_cancel)" || exit 0
+  else
+    _tl un_confirm "$WX_ROOT" "$WINEPREFIX"
+    read -rp "[y/N] > " a || a=n
+    [ "${a,,}" = y ] || exit 0
+  fi
+fi
+
+"$WX_BIN/wiresx" --stop >/dev/null 2>&1 || true
+pkill -f "$WX_BIN/wx-autostart run" 2>/dev/null || true
+rm -f "$HOME/.config/autostart/wiresx-lab-autostart.desktop" "$HOME/.config/autostart/wiresx-lab-finish.desktop"
+rm -f "$WX_RESUME_ENTRY" "$WX_STATE_DIR/resume"
+undo=$("$WX_BIN/wx-root-tasks" --undo 2>/dev/null || true)
+"$WX_ROOT/lib/menu.sh" remove
+tmp=$(mktemp)
+{
+  _tl un_done "$WINEPREFIX" "$LAB" "$WX_CONF_DIR"
+  echo
+  printf '%s\n' "$undo"
+} >"$tmp"
+if ui_have && [ ! -t 0 ]; then ui_textfile "$(_t un_title)" "$tmp"; else cat "$tmp"; fi
+rm -f "$tmp"
+# The kit's folder is removed last (this script, the messages and the bundled yad are in it)
+case "$WX_ROOT" in "$HOME"/.local/share/wiresx) rm -rf "$WX_ROOT" ;; esac

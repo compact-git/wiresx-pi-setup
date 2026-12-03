@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Virtual audio devices for WIRES-X (PipeWire / PulseAudio) — normally not needed
+#   wx-audio on      … create "WIRES-X Virtual Output" / "WIRES-X Virtual Input" and make them the default
+#   wx-audio off     … remove them and restore the previous defaults (wiresx does this at every start)
+#   wx-audio status  … show the state
+#   * Not used with the HRI-200 (WIRES-X picks the HRI-200 audio device by name) nor with PDN (digital)
+set -uo pipefail
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+SINK=wiresx_out; SRC=wiresx_in
+RT="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+IDS="$RT/wx-audio.ids"; PREV="$RT/wx-audio.prev"
+
+need_pactl() {
+  command -v pactl >/dev/null || { _tl audio_no_pactl >&2; exit 2; }
+  for _ in $(seq 1 15); do pactl info >/dev/null 2>&1 && return 0; sleep 1; done
+  _tl audio_no_server >&2; exit 2
+}
+has_sink() { pactl list short sinks 2>/dev/null | awk '{print $2}' | grep -qx "$SINK"; }
+has_src()  { pactl list short sources 2>/dev/null | awk '{print $2}' | grep -qx "$SRC"; }
+
+on() {
+  need_pactl
+  if [ ! -f "$PREV" ]; then
+    printf '%s\n%s\n' "$(pactl get-default-sink 2>/dev/null)" "$(pactl get-default-source 2>/dev/null)" >"$PREV"
+  fi
+  if ! has_sink; then
+    pactl load-module module-null-sink sink_name=$SINK \
+      sink_properties=device.description=WIRES-X_Virtual_Output >>"$IDS"
+  fi
+  if ! has_src; then
+    # On PipeWire, media.class=Audio/Source/Virtual makes it an input device
+    pactl load-module module-null-sink media.class=Audio/Source/Virtual sink_name=$SRC \
+      channel_map=mono sink_properties=device.description=WIRES-X_Virtual_Input >>"$IDS" 2>/dev/null ||
+    pactl load-module module-virtual-source source_name=$SRC master=$SINK.monitor \
+      source_properties=device.description=WIRES-X_Virtual_Input >>"$IDS"
+  fi
+  pactl set-default-sink $SINK
+  pactl set-default-source $SRC
+  status
+}
+
+off() {
+  command -v pactl >/dev/null || return 0
+  pactl info >/dev/null 2>&1 || return 0
+  if [ -f "$IDS" ]; then
+    tac "$IDS" | while read -r id; do [ -n "$id" ] && pactl unload-module "$id" 2>/dev/null; done
+    rm -f "$IDS"
+  fi
+  pactl list short modules 2>/dev/null | awk -v a="$SINK" -v b="$SRC" '$0 ~ a || $0 ~ b {print $1}' |
+    while read -r id; do pactl unload-module "$id" 2>/dev/null; done
+  if [ -f "$PREV" ]; then
+    { read -r s; read -r r; } <"$PREV"
+    [ -n "${s:-}" ] && [ "$s" != "$SINK" ] && pactl set-default-sink "$s" 2>/dev/null
+    [ -n "${r:-}" ] && [ "$r" != "$SRC" ] && pactl set-default-source "$r" 2>/dev/null
+    rm -f "$PREV"
+  fi
+  return 0
+}
+
+status() {
+  need_pactl
+  local s r
+  s=$(has_sink && _t audio_yes || _t audio_no); r=$(has_src && _t audio_yes || _t audio_no)
+  _tl audio_status "$SINK" "$s" "$SRC" "$r"
+  _tl audio_defaults "$(pactl get-default-sink 2>/dev/null)" "$(pactl get-default-source 2>/dev/null)"
+  has_sink && has_src
+}
+
+case "${1:-status}" in
+  on) on ;;
+  off) off ;;
+  status) status ;;
+  *) sed -n '2,6p' "$0"; exit 1 ;;
+esac

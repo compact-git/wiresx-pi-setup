@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Install WIRES-X
+Name[ja]=WIRES-X の導入
+Comment=Install the WIRES-X software you downloaded from YAESU (zip / exe)
+Comment[ja]=YAESU の公式サイトから入手した WIRES-X(zip / exe)を導入します
+Exec=@BIN@/wx-install-wiresx --gui
+Icon=system-software-install
+Terminal=false
+Categories=X-WIRES-X;HamRadio;Network;

@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# The few one-time settings that need the administrator (root) password
+#   wx-root-tasks          … show what is needed; "Run" asks for the password (pkexec),
+#                            "I'll do it myself" only shows the commands
+#   wx-root-tasks --list   … only print what is needed (exit 0 = nothing needed / 1 = something needed)
+#   wx-root-tasks --undo   … show / run the commands that remove the kit's system settings
+# What it may do (each only when needed):
+#   group  … add you to the group that may use serial ports (dialout, or uucp on Arch); log in again afterwards
+#   udev   … /etc/udev/rules.d/70-wiresx-kit.rules: keep ModemManager away from the radio cable / HRI-200,
+#            and let you read the HRI-200's HID (WIRES-X uses it to find the HRI-200)
+#   locale … create the language WIRES-X needs (ja_JP.UTF-8 for the Japanese WIRES-X)
+#   kernel … Raspberry Pi 5 only: use the 4K page kernel (box64 needs it); restart afterwards
+#   x11    … Raspberry Pi OS only: use the X11 desktop instead of Wayland (Japanese input reaches Wine only
+#            through XIM, which does not work on the Wayland desktop); restart afterwards
+# After kernel / x11, the setup continues at the next login (wx-resume).
+set -uo pipefail
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+UI_CLASS=wiresx-lab-settings; UI_TITLE="$(_t root_title)"
+# shellcheck source=../lib/ui.sh
+. "$WX_ROOT/lib/ui.sh"
+RULE=/etc/udev/rules.d/70-wiresx-kit.rules
+ME=$(id -un)
+GRP=$(wx_serial_group)
+WL=$(wx_wine_lang)
+mkdir -p "$LAB" "$LOGS" "$WX_STATE_DIR"
+
+os_like() { . /etc/os-release 2>/dev/null; echo " ${ID:-} ${ID_LIKE:-} "; }
+# Raspberry Pi OS set to a Wayland desktop (labwc / wayfire), switchable with raspi-config
+pi_wayland() {
+  command -v raspi-config >/dev/null || return 1
+  grep -q 'do_wayland' "$(command -v raspi-config)" 2>/dev/null || return 1
+  local c=/etc/lightdm/lightdm.conf re='^[[:space:]]*(user-session|autologin-session)[[:space:]]*='
+  if [ -f "$c" ] && grep -Eq "$re" "$c"; then
+    grep -Eq "$re.*(labwc|wayfire)" "$c"
+    return
+  fi
+  [ "${XDG_SESSION_TYPE:-}" = wayland ] || [ -n "${WAYLAND_DISPLAY:-}" ]
+}
+boot_config() { if [ -f /boot/firmware/config.txt ]; then echo /boot/firmware/config.txt; elif [ -f /boot/config.txt ]; then echo /boot/config.txt; fi; }
+
+rule_text() {
+  cat <<'EOF'
+# WIRES-X kit (AppImage edition): radio cable (Prolific 067b) and HRI-200 (26aa)
+#   keep ModemManager away from them, and let the logged-in user read the HRI-200's HID
+SUBSYSTEM=="tty", ATTRS{idVendor}=="067b", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="26aa", ATTRS{idProduct}=="0002", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="26aa", TAG+="uaccess"
+EOF
+}
+
+locale_cmds() {   # $1 = ja_JP.UTF-8 / en_US.UTF-8
+  local l="$1" like; like=$(os_like)
+  case "$like" in
+    *" ubuntu "*) echo "locale-gen $l" ;;
+    *" debian "*|*" arch "*|*" archlinux "*)
+      echo "sed -i 's/^# *\\(${l} UTF-8\\)/\\1/' /etc/locale.gen"
+      echo "grep -q '^${l} UTF-8' /etc/locale.gen || echo '${l} UTF-8' >>/etc/locale.gen"
+      echo "locale-gen" ;;
+    *" fedora "*|*" rhel "*|*" centos "*) echo "dnf -y install glibc-langpack-${l%%_*}" ;;
+    *" suse "*|*" opensuse "*) echo "zypper -n install glibc-locale" ;;
+    *) return 1 ;;
+  esac
+}
+
+# ---- What is needed: lines "id|description" into TASKS, commands into CMD_<id>
+TASKS=()
+declare -A CMDS=()
+collect() {
+  TASKS=(); CMDS=()
+  if ! id -nG "$ME" | tr ' ' '\n' | grep -qx "$GRP"; then
+    TASKS+=("group|$(_t root_task_group "$GRP")")
+    CMDS[group]="usermod -aG $GRP $ME"
+  fi
+  if [ ! -f "$RULE" ] || [ "$(cat "$RULE" 2>/dev/null)" != "$(rule_text)" ]; then
+    TASKS+=("udev|$(_t root_task_udev "$RULE")")
+    CMDS[udev]="cat >$RULE <<'RULE_EOF'
+$(rule_text)
+RULE_EOF
+udevadm control --reload-rules
+udevadm trigger --subsystem-match=tty --subsystem-match=hidraw"
+  fi
+  if ! wx_locale_ok "$WL"; then
+    local c; c=$(locale_cmds "$WL") || c=""
+    if [ -n "$c" ]; then TASKS+=("locale|$(_t root_task_locale "$WL")"); CMDS[locale]="$c"
+    else TASKS+=("locale-manual|$(_t root_task_locale_manual "$WL")"); fi
+  fi
+  if [ "$(uname -m)" = aarch64 ] && [ "$(getconf PAGESIZE)" != 4096 ]; then
+    local cfg model; cfg=$(boot_config); model=$(tr -d '\0' </proc/device-tree/model 2>/dev/null)
+    if [ -n "$cfg" ] && [[ "$model" == *"Raspberry Pi 5"* || "$model" == *"Compute Module 5"* ]]; then
+      if ! grep -q 'wiresx: kernel8' "$cfg"; then
+        TASKS+=("kernel|$(_t root_task_kernel "$cfg")")
+        CMDS[kernel]="cp -a $cfg $cfg.bak-wiresx-\$(date +%Y%m%d%H%M%S)
+printf '\\n# wiresx: kernel8 (box64/Wine need a 4K page kernel on Pi 5)\\n[pi5]\\nkernel=kernel8.img\\n[all]\\n' >>$cfg"
+      fi
+    fi
+  fi
+  if pi_wayland; then
+    TASKS+=("x11|$(_t root_task_x11)")
+    CMDS[x11]="raspi-config nonint do_wayland W1"
+  fi
+}
+
+script_for() {   # chosen ids → shell script
+  echo "set -e"
+  local id
+  for id in "$@"; do
+    [ -n "${CMDS[$id]:-}" ] || continue
+    echo "echo '== $id'"
+    echo "${CMDS[$id]}"
+  done
+}
+
+after_notes() {   # chosen ids → what to do afterwards
+  local id notes=""
+  for id in "$@"; do
+    case "$id" in
+      group) notes+="$(_t root_after_group)"$'\n' ;;
+      kernel) notes+="$(_t root_after_kernel)"$'\n' ;;
+      x11) notes+="$(_t root_after_x11)"$'\n' ;;
+    esac
+  done
+  printf '%s' "$notes"
+}
+
+show_commands() {   # chosen ids
+  local f="$LAB/root-commands.sh"
+  { echo "#!/bin/sh"; echo "# $(_t root_manual_header)"; script_for "$@"; } >"$f"
+  chmod +x "$f"
+  local text; text="$(_t root_manual_intro "$f")"$'\n\n'"$(script_for "$@" | grep -v '^set -e$' | grep -v "^echo '== ")"
+  if ui_have && [ ! -t 0 ]; then
+    local tmp; tmp=$(mktemp); printf '%s\n' "$text" >"$tmp"
+    ui_textfile "$(_t root_manual_title)" "$tmp"; rm -f "$tmp"
+  else
+    printf '%s\n' "$text"
+  fi
+}
+
+# Runs the chosen settings as root. The log is appended (date, method, exit code), never overwritten.
+# Exit code: 0 = done / 126 = the password window was closed (pkexec) / 127 = no permission or wrong password /
+#            other = a command failed
+run_root() {   # chosen ids
+  local f="$WX_STATE_DIR/root-tasks.sh" rc how
+  script_for "$@" >"$f"
+  { echo; echo "===== $(date '+%F %T') $*"; } >>"$LOGS/root-tasks.log"
+  if command -v pkexec >/dev/null; then
+    how=pkexec
+    pkexec /bin/sh "$f" >>"$LOGS/root-tasks.log" 2>&1; rc=$?
+  elif [ -t 0 ] && command -v sudo >/dev/null; then
+    how=sudo
+    sudo /bin/sh "$f" 2>&1 | tee -a "$LOGS/root-tasks.log"; rc=${PIPESTATUS[0]}
+  else how=none; rc=127; fi
+  echo "===== $how exit_code=$rc" >>"$LOGS/root-tasks.log"
+  rm -f "$f"
+  return "$rc"
+}
+# Settings that work only after a restart: continue the setup at the next login, and offer to restart now
+need_reboot() {   # chosen ids → those that need a restart
+  local id; for id in "$@"; do case "$id" in kernel|x11) echo "$id" ;; esac; done
+}
+after_done() {   # chosen ids (done)
+  local rb; rb=$(need_reboot "$@")
+  if [ -n "$rb" ]; then
+    # shellcheck disable=SC2086
+    "$WX_BIN/wx-resume" --arm $rb
+  fi
+  if ui_have && [ ! -t 0 ]; then
+    ui_info "$(_t root_done)"$'\n'"$(after_notes "$@")"
+  else
+    _tl root_done; after_notes "$@"
+  fi
+  [ -n "$rb" ] && "$WX_BIN/wx-resume" --ask-reboot
+  return 0
+}
+fail_text() {   # exit code → what happened
+  case "$1" in
+    126) _t root_failed_closed ;;
+    127) _t root_failed_auth ;;
+    *)   _t root_failed_cmd "$LOGS/root-tasks.log" ;;
+  esac
+}
+
+if [ "${1:-}" = --undo ]; then
+  undo=""
+  [ -f "$RULE" ] && undo="rm -f $RULE
+udevadm control --reload-rules"
+  cfg=$(boot_config)
+  [ -n "$cfg" ] && grep -q 'wiresx: kernel8' "$cfg" && undo+="
+sed -i '/# wiresx: kernel8/,/^\\[all\\]\$/d' $cfg"
+  grep -qs '^===== .* x11' "$LOGS/root-tasks.log" && ! pi_wayland && undo+="
+raspi-config nonint do_wayland W3   # $(_t root_undo_x11)"
+  _tl root_undo_intro "$GRP" "$ME" "$ME" "$GRP"
+  printf '%s\n' "$undo"
+  exit 0
+fi
+
+collect
+if [ "${1:-}" = --list ]; then
+  [ ${#TASKS[@]} -eq 0 ] && { _tl root_nothing; exit 0; }
+  for t in "${TASKS[@]}"; do echo "- ${t#*|}"; done
+  exit 1
+fi
+[ ${#TASKS[@]} -eq 0 ] && { _tl root_nothing; exit 0; }
+
+ids=(); for t in "${TASKS[@]}"; do ids+=("${t%%|*}"); done
+if ui_have && [ ! -t 0 ]; then
+  rows=(); for t in "${TASKS[@]}"; do rows+=(TRUE "${t#*|}"); done
+  if ui_yad; then
+    sel=$(_yad --list --checklist --text="$(_esc "$(_t root_intro)")" --width=760 --height=380 --column="" --column="$(_t ui_item)" \
+      --print-column=2 --separator="" --button="$(_t root_later):1" --button="$(_t root_myself):2" --button="$(_t root_run):0" "${rows[@]}"); rc=$?
+  else
+    sel=$(_zen --list --checklist --width 760 --height 380 --text "$(_t root_intro)" --column "" --column "$(_t ui_item)" \
+      --separator=$'\n' --ok-label "$(_t root_run)" --cancel-label "$(_t root_later)" --extra-button "$(_t root_myself)" "${rows[@]}"); rc=$?
+    [ "$rc" = 1 ] && [ "$sel" = "$(_t root_myself)" ] && { rc=2; sel=$(for t in "${TASKS[@]}"; do echo "${t#*|}"; done); }
+  fi
+  [ "$rc" = 0 ] || [ "$rc" = 2 ] || exit 0
+  chosen=(); for t in "${TASKS[@]}"; do grep -qxF "${t#*|}" <<<"$sel" && chosen+=("${t%%|*}"); done
+  [ ${#chosen[@]} -gt 0 ] || exit 0
+  if [ "$rc" = 2 ]; then show_commands "${chosen[@]}"; exit 0; fi
+  # Not done (window closed, wrong password, ...): try again, show the commands, or later
+  while :; do
+    rr=0; run_root "${chosen[@]}" || rr=$?
+    if [ "$rr" = 0 ]; then after_done "${chosen[@]}"; break; fi
+    if ui_yad; then
+      rc=0; _yad --image=dialog-warning --width=520 --text="$(_esc "$(fail_text "$rr")")" \
+        --button="$(_t root_later):1" --button="$(_t root_myself):2" --button="$(_t root_retry):0" || rc=$?
+    else
+      rc=0; _zen --question --width 520 --text "$(fail_text "$rr")" --ok-label "$(_t root_retry)" \
+        --cancel-label "$(_t root_later)" --extra-button "$(_t root_myself)" >/tmp/.wx-zen.$$ || rc=$?
+      [ "$rc" = 1 ] && grep -qxF "$(_t root_myself)" /tmp/.wx-zen.$$ && rc=2; rm -f /tmp/.wx-zen.$$
+    fi
+    case "$rc" in
+      0) continue ;;
+      2) show_commands "${chosen[@]}"; break ;;
+      *) ui_info "$(_t root_later_note)"; break ;;
+    esac
+  done
+else
+  _tl root_intro
+  for t in "${TASKS[@]}"; do echo "  - ${t#*|}"; done
+  read -rp "$(_t root_ask_tty) " a || a=n
+  case "${a,,}" in
+    y) rr=0; run_root "${ids[@]}" || rr=$?
+       if [ "$rr" = 0 ]; then after_done "${ids[@]}"
+       else fail_text "$rr"; echo; _tl root_retry_tty; show_commands "${ids[@]}"; fi ;;
+    m) show_commands "${ids[@]}" ;;
+    *) _tl root_later_note ;;
+  esac
+fi

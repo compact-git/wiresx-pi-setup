@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=WIRES-X
+Name[ja]=WIRES-X
+Comment=Start WIRES-X (logs in ~/wiresx-lab/logs)
+Comment[ja]=WIRES-X を起動します(ログは ~/wiresx-lab/logs)
+Exec=@BIN@/wiresx
+Icon=@ICON@
+Terminal=false
+Categories=X-WIRES-X;HamRadio;Network;
+StartupWMClass=wires-x.exe

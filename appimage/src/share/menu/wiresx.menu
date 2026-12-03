@@ -1,0 +1,13 @@
+<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN"
+ "http://www.freedesktop.org/standards/menu-spec/menu-1.0.dtd">
+<!-- WIRES-X kit: a WIRES-X submenu for the kit's own items (Category X-WIRES-X) -->
+<Menu>
+  <Name>Applications</Name>
+  <Menu>
+    <Name>WIRES-X</Name>
+    <Directory>wiresx.directory</Directory>
+    <Include>
+      <Category>X-WIRES-X</Category>
+    </Include>
+  </Menu>
+</Menu>

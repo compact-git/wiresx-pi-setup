@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+# Starting WIRES-X at login and watching it (per user)
+#   wx-autostart on | off            … start WIRES-X at login / do not
+#   wx-autostart watchdog on | off   … watch it (act when it crashes or freezes) / do not
+#   wx-autostart hang <minutes> | off… how long without a response counts as "frozen" (default 3)
+#   wx-autostart hang-action restart | notify | log
+#                                    … when frozen: restart WIRES-X (default) / show a message / only log it
+#   wx-autostart startup-wait <min>  … tell the user when the main window has not appeared after this time (default 5)
+#   wx-autostart inhibit on | off    … no sleep / suspend while WIRES-X runs (default on)
+#   wx-autostart hang-test           … is WIRES-X responding now, and its CPU and network use (to tune the limits)
+#   wx-autostart status              … the current settings
+#   wx-autostart detect              … was "WIRES-X Auto Start" chosen in the installer (registry YmLanAutoStart)
+#                                      exit code 0 = chosen / 1 = not chosen / 2 = not found
+#   wx-autostart run                 … runs at login (not needed by hand)
+#
+# The watchdog does not restart WIRES-X when you end it normally or with wiresx --stop.
+# After 3 crashes within 10 minutes (frozen-and-restarted included) it stops restarting and tells you.
+#
+# "Frozen": the WIRES-X window does not respond (the same test as Windows' "Not responding") for the set time,
+#   and during that time WIRES-X uses almost no CPU and network. When it keeps working in the background
+#   it is not counted as frozen (limits: WX_HANG_CPU / WX_HANG_NET in ~/.config/wiresx-lab/autostart.conf).
+set -uo pipefail
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+CONF="$WX_CONF_DIR/autostart.conf"
+ENTRY="$HOME/.config/autostart/wiresx-lab-autostart.desktop"
+WLOG="$LOGS/watchdog.log"
+STOP="$WX_STATE_DIR/stop-requested"
+PING="$WX_SHARE/watch/wmping.py"
+mkdir -p "$WX_CONF_DIR" "$LOGS" "$WX_STATE_DIR"
+load() {
+  AUTOSTART=off; WATCHDOG=off; HANG_MIN=3; HANG_ACTION=restart; STARTUP_MIN=5; INHIBIT_SLEEP=on
+  WX_FIT_WINDOW=auto; WX_HANG_CPU=20; WX_HANG_NET=60
+  # shellcheck disable=SC1090
+  [ -f "$CONF" ] && . "$CONF"
+}
+load
+
+save() {
+  printf 'AUTOSTART="%s"\nWATCHDOG="%s"\nHANG_MIN="%s"\nHANG_ACTION="%s"\nSTARTUP_MIN="%s"\nINHIBIT_SLEEP="%s"\nWX_FIT_WINDOW="%s"\nWX_HANG_CPU="%s"\nWX_HANG_NET="%s"\n' \
+    "$AUTOSTART" "$WATCHDOG" "$HANG_MIN" "$HANG_ACTION" "$STARTUP_MIN" "$INHIBIT_SLEEP" "$WX_FIT_WINDOW" "$WX_HANG_CPU" "$WX_HANG_NET" >"$CONF"
+  if [ "$AUTOSTART" = on ] || [ "$WATCHDOG" = on ]; then
+    mkdir -p "$(dirname "$ENTRY")"
+    cat >"$ENTRY" <<EOF
+[Desktop Entry]
+Type=Application
+Name=WIRES-X autostart / watchdog
+Name[ja]=WIRES-X 自動起動・見張り
+Exec=$WX_BIN/wx-autostart run
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+  else
+    rm -f "$ENTRY"
+  fi
+}
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$WLOG"; }
+installed() { [ -f "$LAB/wiresx.path" ] && [ -f "$(cat "$LAB/wiresx.path")" ]; }
+UI_CLASS=wiresx-lab-settings; UI_TITLE="WIRES-X"
+# shellcheck source=../lib/ui.sh
+. "$WX_ROOT/lib/ui.sh"
+notify() {
+  if ui_have; then ui_warn "$1" >/dev/null 2>&1 &
+  elif command -v notify-send >/dev/null; then notify-send "WIRES-X" "$1"; fi
+}
+action_label() { case "$1" in notify) _t as_act_notify ;; log) _t as_act_log ;; *) _t as_act_restart ;; esac; }
+onoff() { [ "$1" = on ] && _t as_on || _t as_off; }
+
+# Was "WIRES-X Auto Start" chosen in the installer?
+#   The installer always puts a YmLAN.exe (WIRES-X's autostart program) shortcut in StartUp, chosen or not.
+#   The choice is in the registry: HKCU\Software\YAESUMUSEN\WiRESXA\USER_INF, "YmLanAutoStart" (1 = on / 0 = off).
+#   The key's spelling varies (WIRESXA / WiRESXA) and the value is in a subkey, so any section under
+#   ...\YAESUMUSEN\WIRESXA is searched, and names are compared without case.
+#   Exit code: 0 = chosen / 1 = not chosen / 2 = not found
+#   On Linux YmLAN.exe is not used; WIRES-X itself is started (this script waits for the device and watches it).
+detect() {
+  local reg="$WINEPREFIX/user.reg"
+  [ -f "$reg" ] || return 2
+  awk '/^\[/ { sec = (tolower($0) ~ /^\[software\\\\yaesumusen\\\\wiresxa(\\\\[^]]*)?\]/) }
+       sec && tolower($0) ~ /^"ymlanautostart"=dword:/ { v = substr($0, index($0, ":") + 1) }
+       END { if (v == "") exit 2; exit ((v + 0) == 1 ? 0 : 1) }' "$reg"
+}
+latest_meta() { ls -t "$LOGS"/run_*.meta 2>/dev/null | head -1; }
+meta_val() { sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -1; }
+
+status() {
+  _tl as_st_autostart "$(onoff "$AUTOSTART")"
+  _tl as_st_watchdog "$(onoff "$WATCHDOG")"
+  if [ "$HANG_MIN" = off ] || [ "$HANG_MIN" = 0 ]; then _tl as_st_hang_off
+  else _tl as_st_hang "$HANG_MIN" "$(action_label "$HANG_ACTION")"; fi
+  _tl as_st_startup "$STARTUP_MIN"
+  _tl as_st_inhibit "$(onoff "$INHIBIT_SLEEP")"
+  [ -f "$WLOG" ] && _tl as_st_restarts "$(grep -c 'RESTARTED' "$WLOG")"
+  return 0
+}
+
+# ---- Is it frozen?
+main_window() { wx_xwin main 2>/dev/null | awk '{print $1}'; }   # the main window (not small ones like activation)
+responds() {      # 0 = responds / 1 = no response / 2 = cannot tell
+  local id; id=$(main_window)
+  [ -n "$id" ] || return 2
+  python3 "$PING" "$id" 5 >/dev/null 2>&1
+}
+cpu_ticks() {     # CPU used by WIRES-X (box64 / Wine), in clock ticks
+  local p t=0 v
+  for p in $(pgrep -if 'wires-x\.exe'); do
+    v=$(sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $12 + $13}') || continue
+    t=$((t + ${v:-0}))
+  done
+  echo "$t"
+}
+net_out() {       # packets sent by this PC (TCP + UDP)
+  awk '$1 == "Tcp:" && $2 ~ /^[0-9]/ {t = $12} $1 == "Udp:" && $2 ~ /^[0-9]/ {u = $5} END {print t + u}' /proc/net/snmp
+}
+shot() {          # save the screen
+  local f="$LOGS/$1_$(date +%Y%m%d_%H%M%S).png"
+  if command -v scrot >/dev/null; then scrot -o "$f" 2>/dev/null
+  elif command -v import >/dev/null; then import -window root "$f" 2>/dev/null; fi
+  [ -f "$f" ] && echo "${f##*/}"
+}
+hang_test() {
+  wx_running || { _tl as_not_running; return 1; }
+  local hz c1 n1 c2 n2 r
+  hz=$(getconf CLK_TCK); c1=$(cpu_ticks); n1=$(net_out)
+  responds; r=$?
+  case $r in 0) _tl as_ht_resp_yes ;; 1) _tl as_ht_resp_no ;; *) _tl as_ht_resp_unknown ;; esac
+  sleep 10
+  c2=$(cpu_ticks); n2=$(net_out)
+  _tl as_ht_cpu "$(( (c2 - c1) * 100 / hz / 15 ))" "$WX_HANG_CPU"
+  _tl as_ht_net "$(( (n2 - n1) * 60 / 15 ))" "$WX_HANG_NET"
+  _tl as_ht_rule "$HANG_MIN"
+}
+
+# Wait a little for the device (HRI-200 / PDN cable); USB may be recognized late after login
+wait_device() {
+  local i
+  for i in $(seq 1 45); do
+    { wx_have_hri || wx_have_pdn; } && return 0
+    sleep 2
+  done
+  log "$(_t as_log_no_device)"
+}
+
+# Stop restarting after 3 times within 10 minutes (0 = may restart)
+CRASHES=()
+may_restart() {
+  local now i recent=()
+  now=$(date +%s); CRASHES+=("$now")
+  for i in "${CRASHES[@]}"; do [ $((now - i)) -le 600 ] && recent+=("$i"); done
+  CRASHES=("${recent[@]}")
+  if [ "${#CRASHES[@]}" -ge 3 ]; then
+    log "$(_t as_log_gave_up "${#CRASHES[@]}" "$1")"
+    notify "$(_t as_gave_up)"
+    CRASHES=()
+    return 1
+  fi
+  return 0
+}
+
+watch_loop() {
+  local seen=0 meta rc started stopped i
+  local h_since=0 h_cpu=0 h_net=0 h_done=0 r now mins hz cpu net s what
+  hz=$(getconf CLK_TCK)
+  wx_running && seen=1
+  while sleep 30; do
+    load
+    [ "$WATCHDOG" = on ] || { log "$(_t as_log_watch_off)"; return 0; }
+    if wx_running; then
+      seen=1
+      if [ "$HANG_MIN" = off ] || [ "$HANG_MIN" = 0 ]; then h_since=0; continue; fi
+      responds; r=$?
+      if [ "$r" != 1 ]; then h_since=0; h_done=0; continue; fi     # responds, or cannot tell
+      now=$(date +%s)
+      if [ "$h_since" = 0 ]; then h_since=$now; h_cpu=$(cpu_ticks); h_net=$(net_out); continue; fi
+      [ "$h_done" = 1 ] && continue
+      [ $((now - h_since)) -ge $((HANG_MIN * 60)) ] || continue
+      cpu=$(( ($(cpu_ticks) - h_cpu) * 100 / hz / (now - h_since) ))
+      net=$(( ($(net_out) - h_net) * 60 / (now - h_since) ))
+      mins=$(( (now - h_since) / 60 ))
+      if [ "$cpu" -ge "$WX_HANG_CPU" ] || [ "$net" -ge "$WX_HANG_NET" ]; then
+        log "$(_t as_log_busy "$mins" "$cpu" "$net")"
+        h_since=$now; h_cpu=$(cpu_ticks); h_net=$(net_out)
+        continue
+      fi
+      s=$(shot hang)
+      what=$(_t as_log_hang "$mins" "$cpu" "$net" "${s:-}")
+      case "$HANG_ACTION" in
+        log) log "HANG $what"; h_done=1 ;;
+        notify)
+          log "HANG $what"; h_done=1
+          notify "$(_t as_hang_notify "$mins" "${s:-}")" ;;
+        *)
+          log "HANG $what"
+          "$WX_BIN/wx-wineserver" -k >/dev/null 2>&1
+          for i in $(seq 1 15); do wx_running || break; sleep 2; done
+          wx_running && pkill -KILL -if 'wires-x\.exe' 2>/dev/null
+          sleep 3
+          h_since=0; h_done=0; seen=0
+          may_restart "hang" || continue
+          log "RESTARTED $(_t as_log_restart_hang)"
+          rm -f "$STOP"
+          WX_UNATTENDED=1 "$WX_BIN/wiresx" >/dev/null 2>&1 ;;
+      esac
+      continue
+    fi
+    h_since=0; h_done=0
+    [ "$seen" = 1 ] || continue           # only when it was running and then stopped
+    seen=0
+    meta=$(latest_meta); rc=""
+    for i in $(seq 1 20); do rc=$(meta_val "$meta" exit_code); [ -n "$rc" ] && break; sleep 1; done
+    started=$(date -d "$(meta_val "$meta" started)" +%s 2>/dev/null || echo 0)
+    stopped=$(stat -c %Y "$STOP" 2>/dev/null || echo 0)
+    if [ "$stopped" -ge "$started" ] && [ "$stopped" -gt 0 ]; then log "$(_t as_log_stopped)"; continue; fi
+    if [ "$rc" = 0 ]; then log "$(_t as_log_normal_end)"; continue; fi
+    may_restart "exit ${rc:-?}" || continue
+    log "RESTARTED $(_t as_log_restart_exit "${rc:-?}")"
+    WX_UNATTENDED=1 "$WX_BIN/wiresx" >/dev/null 2>&1
+  done
+}
+
+run() {
+  exec 9>"$WX_STATE_DIR/autostart.lock"
+  flock -n 9 || exit 0                    # only one at a time
+  sleep 15                                # let the desktop get ready
+  # When the setup continues after a restart (wx-resume), wait until it is done (at most 10 minutes)
+  for _ in $(seq 1 120); do wx_resume_pending || break; sleep 5; done
+  if [ "$AUTOSTART" = on ] && installed && ! wx_running; then
+    wait_device
+    log "$(_t as_log_autostart)"
+    rm -f "$STOP"
+    WX_UNATTENDED=1 "$WX_BIN/wiresx" >/dev/null 2>&1
+    sleep 20
+  fi
+  [ "$WATCHDOG" = on ] && watch_loop
+  exit 0
+}
+
+minutes_ok() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 1440 ]; }
+case "${1:-status}" in
+  on) AUTOSTART=on; save; _tl as_set_on ;;
+  off) AUTOSTART=off; save; _tl as_set_off ;;
+  watchdog)
+    case "${2:-}" in
+      on) WATCHDOG=on; save; _tl as_set_watch_on "$WX_BIN/wx-autostart" ;;
+      off) WATCHDOG=off; save; _tl as_set_watch_off ;;
+      *) echo "wx-autostart watchdog on|off" >&2; exit 2 ;;
+    esac ;;
+  hang)
+    case "${2:-}" in
+      off|0) HANG_MIN=off; save; _tl as_set_hang_off ;;
+      *) minutes_ok "${2:-}" || { echo "wx-autostart hang <1-1440> | off" >&2; exit 2; }
+         HANG_MIN="$2"; save; _tl as_set_hang "$HANG_MIN" "$(action_label "$HANG_ACTION")"
+         [ "$WATCHDOG" = on ] || _tl as_set_hang_watch_off ;;
+    esac ;;
+  hang-action)
+    case "${2:-}" in
+      restart|notify|log) HANG_ACTION="$2"; save; _tl as_set_action "$(action_label "$HANG_ACTION")" ;;
+      *) echo "wx-autostart hang-action restart | notify | log" >&2; exit 2 ;;
+    esac ;;
+  startup-wait)
+    minutes_ok "${2:-}" || { echo "wx-autostart startup-wait <minutes>" >&2; exit 2; }
+    STARTUP_MIN="$2"; save; _tl as_set_startup "$STARTUP_MIN" ;;
+  inhibit)
+    case "${2:-}" in
+      on|off) INHIBIT_SLEEP="$2"; save; _tl as_st_inhibit "$(onoff "$INHIBIT_SLEEP")" ;;
+      *) echo "wx-autostart inhibit on|off" >&2; exit 2 ;;
+    esac ;;
+  hang-test) hang_test ;;
+  status) status ;;
+  detect) detect; rc=$?
+    case $rc in 0) _tl as_detect_on ;; 1) _tl as_detect_off ;; *) _tl as_detect_unknown ;; esac
+    exit $rc ;;
+  run) run ;;
+  *) sed -n '2,19p' "$0"; exit 2 ;;
+esac
