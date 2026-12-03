@@ -522,3 +522,9 @@ chk_xim_fix=WIRES-X を終了してから、ログインし直してください
 chk_layout=日本語入力(fcitx5)のキーボードの配列が %s です(OS の設定は %s)。半角/全角キーで ` が入力されます
 chk_layout_fix=wx-input fix-layout(fcitx5 の配列を OS の設定に合わせます)
 chk_layout_btn=fcitx5 の配列を合わせる
+
+# v0.1.3: WIRES-X の導入の仕上げ(インストーラーを閉じたあと)
+inst_finishing=WIRES-X の導入の仕上げをしています。終わると、自動起動について確認します(Raspberry Pi では1〜2分かかることがあります)
+inst_finishing_ports=COM ポートを設定しています…
+inst_finishing_menu=メニューとアイコンを整えています…
+inst_finishing_autostart=自動起動の設定を確認しています…

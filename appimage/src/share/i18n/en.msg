@@ -522,3 +522,9 @@ chk_xim_fix=Quit WIRES-X, then log out and in again (also check that XIM is enab
 chk_layout=The keyboard layout of the input method (fcitx5) is %s (system: %s). The Hankaku/Zenkaku key types `
 chk_layout_fix=wx-input fix-layout (sets fcitx5's layout to the system setting)
 chk_layout_btn=match fcitx5's layout
+
+# v0.1.3: last steps of installing WIRES-X (after the installer is closed)
+inst_finishing=Finishing the WIRES-X installation. When done, you will be asked about starting it at login (this can take a minute or two on a Raspberry Pi)
+inst_finishing_ports=Setting up the COM ports…
+inst_finishing_menu=Updating the menu and the icon…
+inst_finishing_autostart=Checking the start-at-login setting…

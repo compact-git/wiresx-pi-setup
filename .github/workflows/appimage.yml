@@ -110,10 +110,12 @@ jobs:
           EOF
           FILES=(dist/WIRES-X-Setup_*.AppImage dist/*.buildinfo dist/wine-10.0.tar.xz dist/wine-10.0-wiresx-patches.tar.gz
                  dist/yad-14.1-source.tar.gz dist/SHA256SUMS)
-          # The release may already exist (made on the GitHub website together with the tag): fill it in
+          # The release may already exist (made on the GitHub website together with the tag): fill it in.
+          # AppImage releases are always marked "latest", so .../releases/latest (the website's link) opens them.
+          # (Raspberry Pi kit releases are made without "Set as the latest release".)
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release edit "$GITHUB_REF_NAME" --title "WIRES-X Linux Kit $VER (AppImage)" --notes-file notes.md
+            gh release edit "$GITHUB_REF_NAME" --title "WIRES-X Linux Kit $VER (AppImage)" --notes-file notes.md --latest
             gh release upload "$GITHUB_REF_NAME" --clobber "${FILES[@]}"
           else
-            gh release create "$GITHUB_REF_NAME" --title "WIRES-X Linux Kit $VER (AppImage)" --notes-file notes.md "${FILES[@]}"
+            gh release create "$GITHUB_REF_NAME" --title "WIRES-X Linux Kit $VER (AppImage)" --notes-file notes.md --latest "${FILES[@]}"
           fi

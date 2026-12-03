@@ -176,7 +176,7 @@ fi
 # (No time limit: the Raspberry Pi kit's 60-second limit closed an installer that was left open.)
 _tl inst_waiting
 "$WX_BIN/wx-wineserver" -w || true
-
+_tl inst_finishing
 FOUND=$(find_wiresx)
 if [ -z "$FOUND" ]; then
   rm -f "$PENDING"; pending_entry off
@@ -198,13 +198,27 @@ pending_entry() {
 
 # ---- Last steps (after the installer)
 fstep() { mkdir -p "$LOGS"; echo "$(date '+%F %T') $(_t inst_step "$*")" >>"$STEPLOG"; }
+# A progress window while the last steps run (they take a while after the installer screen closes,
+# above all on a Raspberry Pi), closed before the Auto Start question
+PROG=0
+prog_start() {
+  if ui_have && { [ "$GUI" = 1 ] || [ ! -t 0 ]; }; then
+    exec 8> >(ui_progress "$(_t inst_finishing)" >/dev/null 2>&1)
+    PROG=1
+  fi
+}
+prog() { [ "$PROG" = 1 ] && { echo "$1" >&8; } 2>/dev/null; return 0; }
+prog_end() { [ "$PROG" = 1 ] && { exec 8>&-; PROG=0; sleep 1; }; return 0; }
 finish() {
 FOUND="$1"
+prog_start
+prog "$(_t inst_finishing_ports)"
 fstep "start ($FOUND)"
 echo "$FOUND" >"$LAB/wiresx.path"
 _tl inst_done_path "$FOUND"
 "$WX_BIN/wx-prefix" ports >/dev/null || true
 fstep "ports done"
+prog "$(_t inst_finishing_menu)"
 
 # Menu icon: WIRES-X's own icon, taken from the program on your PC (not part of the kit).
 # Needs icoutils (wrestool / icotool); without it the kit's icon stays.
@@ -229,7 +243,9 @@ command -v update-desktop-database >/dev/null && update-desktop-database -q "$HO
 fstep "menu done"
 # "WIRES-X Auto Start" chosen in the installer (registry YmLanAutoStart = 1) → start WIRES-X at login here too.
 # Not chosen / unknown → ask once (later: WIRES-X Settings)
+prog "$(_t inst_finishing_autostart)"
 adet=0; "$WX_BIN/wx-autostart" detect >/dev/null || adet=$?
+prog_end
 fstep "Auto Start detect $adet (0=chosen 1=not chosen 2=unknown)"
 if [ "$adet" = 0 ]; then
   "$WX_BIN/wx-autostart" on >/dev/null && _tl inst_autostart_on_from_installer
