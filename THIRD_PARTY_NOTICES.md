@@ -7,7 +7,7 @@ wiresx-pi-setup(このキット)本体は MIT ライセンスです(`LICENSE`)�
 
 | 部品 | 場所 | ライセンス | ソース |
 |---|---|---|---|
-| Wine の修正版(wininet.dll / msgsm32.acm / comctl32.dll) | `wiresx/lab/share/wine-fixes/` | GNU LGPL 2.1 以降 | Wine 10.0(https://gitlab.winehq.org/wine/wine の `wine-10.0` タグ)に、同梱の `wine-10.0-wiresx.patch` を当てて i386 向けにビルドしたもの |
+| Wine の修正版(wininet.dll / msgsm32.acm / comctl32.dll / user32.dll) | `wiresx/lab/share/wine-fixes/` | GNU LGPL 2.1 以降 | Wine 10.0(https://gitlab.winehq.org/wine/wine の `wine-10.0` タグ)に、同梱の `wine-10.0-wiresx.patch` を当てて i386 向けにビルドしたもの |
 
 ## セットアップ中に取得・導入するもの(キットには同梱しない)
 
@@ -17,7 +17,8 @@ wiresx-pi-setup(このキット)本体は MIT ライセンスです(`LICENSE`)�
 | box64 | Pi-Apps-Coders のリポジトリ(https://pi-apps-coders.github.io/box64-debs/)から deb で導入(Pi 5 は `box64-rpi5arm64`、Pi 4 は `box64-rpi4arm64`)。入らないときだけ、予備として https://github.com/ptitSeb/box64 のソースからビルド | MIT | 既定は `BOX64_SOURCE="repo"`(`/etc/wiresx-lab.conf`) |
 | WhiteSur GTK テーマ | https://github.com/vinceliuice/WhiteSur-gtk-theme | MIT | |
 | WhiteSur アイコンテーマ | https://github.com/vinceliuice/WhiteSur-icon-theme | GPL-3.0 | |
-| Raspberry Pi OS / Debian のパッケージ(Xfce、fcitx5、Mozc、yad、xrdp、x11vnc、Samba など) | apt | 各パッケージのライセンス | |
+| Raspberry Pi OS / Debian のパッケージ(Xfce、fcitx5、Mozc、yad、xrdp、x11vnc、Samba、Mousepad、nomacs(nomacs-l10n)、VLC など) | apt | 各パッケージのライセンス | |
+| Remo Frost(Host) | 「追加の部品・機能」または SD カードの作成で「ブラウザ(Remo Frost)」を選んだときだけ、https://github.com/compact-git/remo-frost の配布元の導入スクリプトで取得 | MIT | |
 | 「追加の部品・機能」で入れるコーデック(ffmpeg、GStreamer のプラグイン) | apt(利用者が選んだときだけ) | 各パッケージのライセンス | |
 | 利用者が追加するアプリ(Flatpak / deb / AppImage / Windows アプリ) | 利用者が取得 | 各アプリのライセンス | |
 
