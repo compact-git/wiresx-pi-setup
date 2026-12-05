@@ -7,4 +7,4 @@ Comment[ja]=WIRES-X 用のフォルダ(~/.wine-wiresx)だけの Wine 設定で�
 Exec=@BIN@/wx-wine winecfg
 Icon=preferences-system
 Terminal=false
-Categories=X-WIRES-X;HamRadio;Settings;
+Categories=X-WIRES-X;HamRadio;

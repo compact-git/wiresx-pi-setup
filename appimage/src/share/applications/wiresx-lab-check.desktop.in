@@ -7,4 +7,4 @@ Comment[ja]=環境を確認します。ログの解析・接続の試験・レ�
 Exec=@BIN@/wx-term wx-check menu
 Icon=utilities-system-monitor
 Terminal=false
-Categories=X-WIRES-X;HamRadio;System;
+Categories=X-WIRES-X;HamRadio;

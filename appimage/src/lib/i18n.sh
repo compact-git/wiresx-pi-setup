@@ -37,7 +37,23 @@ wx_load_msgs() {
 
 # shellcheck disable=SC2059
 _t() { local k="$1"; shift; printf -- "${WXMSG[$k]:-$k}" "$@"; }
-_tl() { _t "$@"; printf '\n'; }
+# A message on its own line. On a terminal (or WX_COLOR=1; NO_COLOR turns it off) the marks are coloured
+# like the Raspberry Pi kit: headings (===) cyan, [OK] green, [!] / [注意] / [Note] yellow, [NG] / [Error] red
+_tl() {
+  local m; m=$(_t "$@")
+  if [ -z "${NO_COLOR:-}" ] && { [ -t 1 ] || [ "${WX_COLOR:-}" = 1 ]; }; then
+    case "$m" in
+      ===*) m=$'\e[96m'"$m"$'\e[0m' ;;
+      *"[OK]"*) m="${m/\[OK\]/$'\e[32m'[OK]$'\e[0m'}" ;;
+      *"[NG]"*) m="${m/\[NG\]/$'\e[31m'[NG]$'\e[0m'}" ;;
+      *"[Error]"*) m="${m/\[Error\]/$'\e[31m'[Error]$'\e[0m'}" ;;
+      *"[!]"*) m="${m/\[!\]/$'\e[33m'[!]$'\e[0m'}" ;;
+      *"[注意]"*) m="${m/\[注意\]/$'\e[33m'[注意]$'\e[0m'}" ;;
+      *"[Note]"*) m="${m/\[Note\]/$'\e[33m'[Note]$'\e[0m'}" ;;
+    esac
+  fi
+  printf '%s\n' "$m"
+}
 
 WX_UI_LANG=$(wx_ui_lang)
 export WX_UI_LANG

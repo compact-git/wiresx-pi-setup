@@ -86,15 +86,15 @@ inst_done_path=[OK] Installed: %s
 inst_icon_done=[OK] The menu icon is now WIRES-X's own icon
 inst_autostart_on_from_installer=[OK] "WIRES-X Auto Start" was chosen in the installer, so WIRES-X will start at login
 inst_autostart_not_chosen=     "WIRES-X Auto Start" was not chosen in the installer
-inst_ask_autostart_tty=Start WIRES-X automatically at login? [y/N] >
-inst_ask_autostart=Start WIRES-X automatically at login?\n(This can be changed later in "WIRES-X Settings")
-inst_autostart_yes=Start it
+inst_ask_autostart_tty=Start WIRES-X automatically when you log in (after turning on the computer)? [y/N] >
+inst_ask_autostart=Start WIRES-X automatically when you log in (after turning on the computer)?\n(This can be changed later in "WIRES-X Settings")
+inst_autostart_yes=Start at login
 inst_autostart_no=Do not start
 inst_autostart_on=[OK] WIRES-X will start at login
 inst_autostart_off=     WIRES-X will not start at login (can be changed later in "WIRES-X Settings")
 inst_next=Next: start "WIRES-X" from the menu (or the wiresx command)\n      The first start shows WIRES-X's ID activation screen
 inst_complete_gui=WIRES-X has been installed.\nStart it with "WIRES-X" in the menu. The first start shows the ID activation screen.\n\nStart it now?
-inst_start_now=Start
+inst_start_now=Start now
 inst_finish_previous=Completing the last steps of the previous installation
 
 # ---- wx-autostart
@@ -349,7 +349,7 @@ chk_wiresx_exe=Program: %s
 chk_wiresx_none=not installed
 chk_wiresx_none_fix="Install WIRES-X" in the menu (or wx-install-wiresx)
 chk_wine_lang=WIRES-X language %s: %s
-chk_installer_autostart="WIRES-X Auto Start" in the installer: %s
+chk_installer_autostart="WIRES-X Auto Start" chosen when installing: %s (used once at the end of the installation as the start-at-login default; the current setting is the "Start at login" line)
 chk_qsl_note=To show QSL pictures, check "QSL image" in WIRES-X: Settings → Node settings
 chk_no_xwayland=Wayland desktop without XWayland (%s / %s)
 chk_no_xwayland_fix=Install XWayland, or choose an X11 (Xorg) session on the login screen
@@ -528,3 +528,8 @@ inst_finishing=Finishing the WIRES-X installation. When done, you will be asked 
 inst_finishing_ports=Setting up the COM ports…
 inst_finishing_menu=Updating the menu and the icon…
 inst_finishing_autostart=Checking the start-at-login setting…
+
+# v0.1.4: Piキット v0.3.16 に合わせた変更
+chk_wifi_rej16=Wi-Fi: the Wi-Fi chip's authentication timed out (status_code=16) %s times since this start. Wi-Fi may fail to connect at start-up
+chk_wifi_rej16_fix=With a WPA2 router this may help (a WPA3-only router will then not connect): echo 'options brcmfmac feature_disable=0x82000' | sudo tee /etc/modprobe.d/wiresx-brcmfmac.conf, then restart
+chk_wifi_fix_set=Wi-Fi: the chip setting (feature_disable=0x82000) is in place: %s

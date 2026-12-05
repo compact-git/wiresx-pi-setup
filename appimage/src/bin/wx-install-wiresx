@@ -268,7 +268,7 @@ _tl inst_next
 rm -f "$PENDING"; pending_entry off
 fstep "complete"
 if ui_have && [ ! -t 0 ]; then
-  ui_question "$(_t inst_complete_gui)" "$(_t inst_start_now)" "$(_t ui_close)" && setsid -f "$WX_BIN/wiresx" >/dev/null 2>&1 </dev/null
+  ui_question "$(_t inst_complete_gui)" "$(_t inst_start_now)" "$(_t set_later)" && setsid -f "$WX_BIN/wiresx" >/dev/null 2>&1 </dev/null
 fi
 return 0
 }

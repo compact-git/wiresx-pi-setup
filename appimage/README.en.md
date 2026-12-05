@@ -85,6 +85,8 @@ In a terminal (with `~/.local/bin` in PATH): `wiresx` / `wx-check` / `wx-setting
   - The environment check may say e.g. "COM1 is the same device as COM4". That number is added by Wine; use COM3 / COM4 in WIRES-X
 - If an input method (fcitx / IBus) is running, it works in WIRES-X; when started from a terminal, the kit sets it up automatically
 - When WIRES-X does not fit on the screen, it is maximized automatically
+- YmLAN.exe, which comes with WIRES-X, is a resident watchdog that always runs whatever the auto-start setting is, and it is what switches auto start on and off (WIRES-X itself has no such setting). The kit does not run YmLAN.exe; its own watchdog and "WIRES-X Settings" take its place. "WIRES-X Auto Start" chosen in the installer is read once at the end of the installation and used as the start-at-login default; change it later in "WIRES-X Settings"
+- If a Raspberry Pi's Wi-Fi sometimes fails to connect at start-up (the Wi-Fi chip's authentication timing out), the environment check counts it and shows a fix
 - Logs are in `~/wiresx-lab/logs`. When asking for help, use "WIRES-X Environment Check" → 4 (report)
 
 ## Updating and uninstalling
