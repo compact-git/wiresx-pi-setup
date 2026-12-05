@@ -7,4 +7,4 @@ Comment[ja]=キット(Wine・メニュー)を削除します。WIRES-X のフォ
 Exec=@BIN@/wx-uninstall
 Icon=edit-delete
 Terminal=false
-Categories=X-WIRES-X;HamRadio;System;
+Categories=X-WIRES-X;HamRadio;

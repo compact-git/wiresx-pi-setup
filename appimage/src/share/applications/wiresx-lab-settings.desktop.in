@@ -7,5 +7,5 @@ Comment[ja]=自動起動・見張り・実行中のスリープ・使う機器(H
 Exec=@BIN@/wx-settings
 Icon=preferences-system
 Terminal=false
-Categories=X-WIRES-X;HamRadio;Settings;
+Categories=X-WIRES-X;HamRadio;
 StartupWMClass=wiresx-lab-settings

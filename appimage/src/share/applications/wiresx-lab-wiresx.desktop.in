@@ -7,5 +7,5 @@ Comment[ja]=WIRES-X を起動します(ログは ~/wiresx-lab/logs)
 Exec=@BIN@/wiresx
 Icon=@ICON@
 Terminal=false
-Categories=X-WIRES-X;HamRadio;Network;
+Categories=X-WIRES-X;HamRadio;
 StartupWMClass=wires-x.exe

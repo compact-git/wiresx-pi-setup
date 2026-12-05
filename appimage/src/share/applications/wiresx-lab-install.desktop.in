@@ -7,4 +7,4 @@ Comment[ja]=YAESU の公式サイトから入手した WIRES-X(zip / exe)を導�
 Exec=@BIN@/wx-install-wiresx --gui
 Icon=system-software-install
 Terminal=false
-Categories=X-WIRES-X;HamRadio;Network;
+Categories=X-WIRES-X;HamRadio;

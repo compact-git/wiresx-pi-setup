@@ -80,7 +80,7 @@ def T(key, *args):
         return s
 
 
-COLOR = sys.stdout.isatty()
+COLOR = (sys.stdout.isatty() or os.environ.get("WX_COLOR") == "1") and not os.environ.get("NO_COLOR")
 
 
 def col(s, c):
@@ -323,6 +323,17 @@ def check_env(quick=False):
     if Path("/opt/wiresx-lab").exists():
         c.add("WARN", G("system"), T("chk_pikit_present"), fix=T("chk_pikit_present_fix"))
     # --- kit
+    # Raspberry Pi Wi-Fi (brcmfmac): the chip's firmware timing out during authentication (status_code=16)
+    # can leave Wi-Fi unconnected at start-up. Only tell; the fix (a module option) is left to the user.
+    if arch == "aarch64" and os.path.isdir("/sys/module/brcmfmac"):
+        conf = [str(f) for f in Path("/etc/modprobe.d").glob("*.conf") if "feature_disable=0x82000" in read_text(f)]
+        if conf:
+            c.add("INFO", G("system"), T("chk_wifi_fix_set", ", ".join(conf)))
+        elif shutil.which("journalctl"):
+            rc, out = run(["journalctl", "-b", "--no-pager", "-o", "cat", "-g", "ASSOC-REJECT bssid=00:00:00:00:00:00 status_code=16"], 15)
+            n = len([l for l in out.splitlines() if "status_code=16" in l]) if rc == 0 else 0
+            if n >= 3:
+                c.add("WARN", G("system"), T("chk_wifi_rej16", n), fix=T("chk_wifi_rej16_fix"))
     c.add("INFO", G("kit"), T("chk_kit_version", VERSION, WX_ROOT))
     yad = shutil.which("yad") or (str(WX_ROOT / "runtime/tools/yad") if (WX_ROOT / "runtime/tools/yad").exists() else "")
     yad_ok = bool(yad) and re.match(r"^\d", run([yad, "--version"], 10)[1] or "") is not None
@@ -444,7 +455,9 @@ def check_env(quick=False):
             real = os.path.realpath(dd)
             if real in mine:
                 c.add("INFO", G("wine"), T("chk_com_dup", n, mine[real], mine[real]))
-        secs = [s for s in wine_reg_find_sections(sysreg, r"Enum\\\\USB\\\\VID_067B") if not s.lower().endswith("device parameters")]
+        pvid = re.sub(r"[^0-9A-Fa-f]", "", penv.get("VID", "067B")) or "067B"
+        secs = [s for s in wine_reg_find_sections(sysreg, rf"Enum\\\\USB\\\\VID_{pvid}")
+                if "wiresxlab0" in s.lower() and not s.lower().endswith("device parameters")]
         if secs:
             fname = wine_reg_section(sysreg, secs[0].replace("\\\\", "\\")).get("FriendlyName", "")
             c.add("OK" if fname.endswith(f"({COM_PORT})") else "WARN", G("wine"), T("chk_setupapi", fname or "-"),

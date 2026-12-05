@@ -86,15 +86,15 @@ inst_done_path=[OK] 導入しました: %s
 inst_icon_done=[OK] メニューのアイコンを WIRES-X のアイコンにしました
 inst_autostart_on_from_installer=[OK] インストーラーの「WIRES-X Auto Startを有効とする」に合わせて、ログイン時に WIRES-X を起動する設定にしました
 inst_autostart_not_chosen=     インストーラーで「WIRES-X Auto Startを有効とする」は選ばれていません
-inst_ask_autostart_tty=ログイン時に WIRES-X を自動で起動しますか? [y/N] >
-inst_ask_autostart=ログイン時に WIRES-X を自動で起動しますか?\n(あとから「WIRES-X の設定」で切り替えられます)
-inst_autostart_yes=起動する
+inst_ask_autostart_tty=ログインしたとき(パソコンの電源を入れてログインしたとき)に、WIRES-X を自動で起動しますか? [y/N] >
+inst_ask_autostart=ログインしたとき(パソコンの電源を入れてログインしたとき)に、WIRES-X を自動で起動しますか?\n(あとから「WIRES-X の設定」で切り替えられます)
+inst_autostart_yes=ログイン時に起動する
 inst_autostart_no=起動しない
 inst_autostart_on=[OK] ログイン時に WIRES-X を起動する設定にしました
 inst_autostart_off=     ログイン時には起動しません(あとから「WIRES-X の設定」で切り替えられます)
 inst_next=次の手順: メニューの「WIRES-X」から起動します(または wiresx コマンド)\n         初めて起動すると、WIRES-X の ID 認証(アクティベーション)の画面が出ます
 inst_complete_gui=WIRES-X の導入が終わりました。\nメニューの「WIRES-X」から起動できます。初めて起動すると、ID 認証(アクティベーション)の画面が出ます。\n\n今すぐ起動しますか?
-inst_start_now=起動する
+inst_start_now=今すぐ起動する
 inst_finish_previous=前回の導入の仕上げを行います
 
 # ---- wx-autostart(自動起動・見張り)
@@ -349,7 +349,7 @@ chk_wiresx_exe=実行ファイル: %s
 chk_wiresx_none=未導入
 chk_wiresx_none_fix=メニューの「WIRES-X の導入」(または wx-install-wiresx)
 chk_wine_lang=WIRES-X の言語 %s: %s
-chk_installer_autostart=インストーラーの「WIRES-X Auto Startを有効とする」: %s
+chk_installer_autostart=インストールのときの「WIRES-X Auto Startを有効とする」: %s(導入の最後に、ログイン時の起動の初期値として使いました。今の設定は「ログイン時の起動」の行)
 chk_qsl_note=QSL 画像を表示するには、WIRES-X の 設定 → 自局Node設定 の「QSL画像」にチェックを入れてください
 chk_no_xwayland=Wayland のデスクトップで、XWayland がありません(%s / %s)
 chk_no_xwayland_fix=XWayland を入れるか、ログイン画面で X11(Xorg)のセッションを選んでください
@@ -528,3 +528,8 @@ inst_finishing=WIRES-X の導入の仕上げをしています。終わると、
 inst_finishing_ports=COM ポートを設定しています…
 inst_finishing_menu=メニューとアイコンを整えています…
 inst_finishing_autostart=自動起動の設定を確認しています…
+
+# v0.1.4: Piキット v0.3.16 に合わせた変更
+chk_wifi_rej16=Wi-Fi: この起動で、Wi-Fi の部品の認証の時間切れ(status_code=16)が %s 回ありました。起動時などに Wi-Fi がつながらなくなることがあります
+chk_wifi_rej16_fix=WPA2 のルーターなら、次で直ることがあります(WPA3 だけのルーターではつながらなくなるので注意): echo 'options brcmfmac feature_disable=0x82000' | sudo tee /etc/modprobe.d/wiresx-brcmfmac.conf のあと再起動
+chk_wifi_fix_set=Wi-Fi: 部品の設定(feature_disable=0x82000)が入っています: %s
